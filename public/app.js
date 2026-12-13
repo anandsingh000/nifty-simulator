@@ -506,9 +506,9 @@ async function loadLiveStatus() {
 }
 
 // ---------- simulator: option chain + open interest for any back date / back-dated expiry ----------
-const SIM = { start: null, end: null, expiry: null, tf: 60, speed: 3, days: [], ticks: [], cur: 0, timer: null, pos: [], lots: 1, range: 'all', expiries: [] };
+const SIM = { start: null, end: null, expiry: null, tf: 60, speed: 3, days: [], ticks: [], cur: 0, timer: null, pos: [], lots: 1, range: 'all', expiries: [], seq: 0, target: null, stoploss: null, armed: true, note: '' };
 const simSpotChart = new LineChart($('#simSpotChart')), itOiBar = new BarChart($('#itOiBar')), itOiLine = new LineChart($('#itOiLine'));
-simSpotChart.fmtL = v => INR2.format(v); itOiLine.fmtL = v => fmtOI(v); itOiLine.fmtR = v => v.toFixed(2);
+simSpotChart.fmtL = v => INR2.format(v); simSpotChart.fmtR = v => fmtMoney(v); itOiLine.fmtL = v => fmtOI(v); itOiLine.fmtR = v => v.toFixed(2);
 const TFS = [[1, '1 min'], [5, '5 min'], [15, '15 min'], [30, '30 min'], [60, '1 hour'], ['D', '1 day']];
 const nearestIdx = (arr, v) => { let b = 0, bd = Infinity; arr.forEach((x, j) => { const d = Math.abs(x - v); if (d < bd) { bd = d; b = j; } }); return b; };
 const barMin = (doc, i) => doc.step === 0 || i >= doc.s.length - 1 ? 15 * 60 + 30 : 9 * 60 + 15 + i * doc.step;
@@ -607,14 +607,25 @@ function mountSimControls() {
         ${TFS.map(([v, n]) => `<button class="tbtn tf ${v === SIM.tf ? 'on' : ''}" data-tf="${v}" ${avail.includes(v) ? '' : `disabled title="Yahoo par itna purana ${n} data nahi hai"`}>${n}</button>`).join('')}
         <span class="sep"></span><span class="lbl">Speed</span>
         ${[1, 3, 5].map(x => `<button class="tbtn spd ${x === SIM.speed ? 'on' : ''}" data-speed="${x}">${x}s</button>`).join('')}
+        <span class="sep"></span><span class="lbl" title="Play ke dauraan jab positions ka total P&L is rakam tak pahunch jaye to autoplay pause ho jata hai">Auto-pause</span>
+        <span class="lbl">Target ₹</span><input type="number" class="sim-num" data-sim="target" value="${SIM.target == null ? '' : SIM.target}" placeholder="—">
+        <span class="lbl">Stoploss ₹</span><input type="number" class="sim-num" data-sim="stoploss" value="${SIM.stoploss == null ? '' : SIM.stoploss}" placeholder="—">
       </div>
       <div class="sim-row"><span class="lbl">Jump</span>
         ${[['-1D', '← 1 day'], ['-30', '← 30 min'], ['-15', '← 15 min'], ['-5', '← 5 min'], ['-1', '← 1 min']].map(([v, n]) => `<button class="tbtn" data-jump="${v}">${n}</button>`).join('')}
         <span style="flex:1"></span>
         ${[['1', '1 min →'], ['5', '5 min →'], ['15', '15 min →'], ['30', '30 min →'], ['1D', '1 day →']].map(([v, n]) => `<button class="tbtn" data-jump="${v}">${n}</button>`).join('')}
       </div>`;
+    el.oninput = e => {
+      const c = e.target.closest('[data-sim=target], [data-sim=stoploss]'); if (!c) return;
+      const v = c.value === '' ? null : +c.value;
+      if (c.dataset.sim === 'target') SIM.target = v; else SIM.stoploss = v;
+      SIM.armed = true; SIM.note = '';
+      $$(`[data-sim="${c.dataset.sim}"]`).forEach(x => { if (x !== c) x.value = c.value; });
+    };
     el.onclick = e => {
       const b = e.target.closest('button'); if (!b || b.disabled) return;
+      if (b.dataset.nav === 'play') { toggleSim(); return; }
       if (b.dataset.nav) { stopSim(); const n = SIM.ticks.length; if (b.dataset.nav === 'first') SIM.cur = 0; else if (b.dataset.nav === 'last') SIM.cur = n - 1; else if (b.dataset.nav === 'prev') SIM.cur = Math.max(0, SIM.cur - 1); else if (b.dataset.nav === 'next') SIM.cur = Math.min(n - 1, SIM.cur + 1); else if (b.dataset.nav === 'play') { toggleSim(); return; } renderSim(); }
       else if (b.dataset.tf) { stopSim(); SIM.tf = b.dataset.tf === 'D' ? 'D' : +b.dataset.tf; SIM.cur = 0; simBuildTicks(); renderSim(); }
       else if (b.dataset.speed) { SIM.speed = +b.dataset.speed; if (SIM.timer) { stopSim(); toggleSim(); } renderSim(); }
@@ -637,8 +648,44 @@ function stopSim() { if (SIM.timer) { clearInterval(SIM.timer); SIM.timer = null
 function toggleSim() {
   if (SIM.timer) { stopSim(); syncSimControls(); return; }
   if (SIM.cur >= SIM.ticks.length - 1) SIM.cur = 0;
-  SIM.timer = setInterval(() => { if (SIM.cur >= SIM.ticks.length - 1) { stopSim(); renderSim(); return; } SIM.cur++; renderSim(); }, SIM.speed * 1000);
+  SIM.note = ''; SIM.armed = true;
+  SIM.timer = setInterval(() => {
+    if (SIM.cur >= SIM.ticks.length - 1) { stopSim(); renderSim(); return; }
+    SIM.cur++; simCheckAuto(); renderSim();
+  }, SIM.speed * 1000);
   syncSimControls();
+}
+// while playing: pause automatically when the positions' P&L touches the target or the stop-loss
+function simCheckAuto() {
+  if (!SIM.armed || !SIM.pos.length || (SIM.target == null && SIM.stoploss == null)) return;
+  const t = SIM.ticks[SIM.cur], v = simPosPnl(t.doc, t.i);
+  let msg = null;
+  if (SIM.target != null && v >= SIM.target) msg = `Target ${fmtMoney(SIM.target)} mil gaya — ${simLabel(t)} par pause hua`;
+  else if (SIM.stoploss != null && v <= SIM.stoploss) msg = `Stoploss ${fmtMoney(SIM.stoploss)} lag gaya — ${simLabel(t)} par pause hua`;
+  if (msg) { stopSim(); SIM.armed = false; SIM.note = msg; }
+}
+// total P&L of all positions if the market were at bar i of that day's document
+function simPosPnl(doc, i) {
+  let total = 0;
+  for (const p of SIM.pos) { const ki = doc.k.indexOf(p.k); if (ki >= 0) total += p.s * p.q * p.lot * (simPx(doc, ki, p.t, i) - p.px); }
+  return total;
+}
+const simFirstEntryMs = () => SIM.pos.length ? Math.min(...SIM.pos.map(p => p.ms)) : Infinity;
+function simPeakMarkers(vals) {
+  let hi = -1, lo = -1;
+  vals.forEach((v, i) => { if (v == null) return; if (hi < 0 || v > vals[hi]) hi = i; if (lo < 0 || v < vals[lo]) lo = i; });
+  return hi >= 0 && hi !== lo ? [{ i: hi, color: '#22c55e', label: 'Max profit', row: 1 }, { i: lo, color: '#ef4444', label: 'Max loss', row: 0 }] : [];
+}
+// highest and lowest total P&L over the whole simulation (from the first entry onwards)
+function simExtremePills() {
+  if (!SIM.pos.length) return '';
+  const start = simFirstEntryMs(); let hi = -1, lo = -1; const vals = [];
+  SIM.ticks.forEach((t, k) => { vals.push(t.ms < start ? null : simPosPnl(t.doc, t.i)); });
+  vals.forEach((v, k) => { if (v == null) return; if (hi < 0 || v > vals[hi]) hi = k; if (lo < 0 || v < vals[lo]) lo = k; });
+  if (hi < 0) return '';
+  const when = k => SIM.ticks[k].doc.step === 0 ? fmtDate(SIM.ticks[k].doc.d, false) + ' close' : simLabel(SIM.ticks[k]);
+  return `<span class="pill">Max profit: <b class="pos">${fmtMoney(vals[hi], true)}</b> · ${when(hi)} <a href="#" class="goto" data-goto="${hi}">is waqt par jao</a></span>` +
+         `<span class="pill">Max loss: <b class="neg">${fmtMoney(vals[lo], true)}</b> · ${when(lo)} <a href="#" class="goto" data-goto="${lo}">is waqt par jao</a></span>`;
 }
 function simJump(v) {
   const t = SIM.ticks[SIM.cur]; if (!t) return; stopSim();
@@ -659,6 +706,7 @@ function renderSim() {
   syncSimControls();
   const t = SIM.ticks[SIM.cur], doc = t.doc, i = t.i, x = doc.x, ks = doc.k, s = doc.s[i], a = nearestIdx(ks, atmOf(s));
   const chg = s - doc.pc, ivA = (simIv(doc, a, 'CE', i) + simIv(doc, a, 'PE', i)) / 2, fut = simFwd(doc, i);
+  $$('[data-sim-note]').forEach(el => el.textContent = SIM.note || '');
   $$('[data-sim-datetime]').forEach(el => el.textContent = simLabel(t) + (SIM.tf === 'D' && doc.step !== 0 ? '  ·  close' : ''));
   $$('[data-sim-chips]').forEach(el => el.innerHTML = `<span class="chip green">Spot <b>${INR2.format(s)}</b></span><span class="chip ${chg >= 0 ? 'green' : 'amber'}">Change <b>${span(chg, v => fmtPts(v))} ${span(chg, v => fmtPct(v / doc.pc * 100))}</b></span><span class="chip amber" title="Asli ATM call–put premium se nikla forward">Futures (implied) <b>${INR.format(fut)}</b></span><span class="chip">Lot size <b>${doc.lot}</b></span><span class="chip blue">${S.sym} IV <b>${(ivA * 100).toFixed(2)}</b></span>${IDX.hasVix === false ? '' : '<span class="chip">India VIX <b>' + doc.v[i].toFixed(2) + '</b></span>'}`);
   $$('[data-sim-expiry-label]').forEach(el => el.textContent = `${fmtDate(doc.d, false)} · expiry ${fmtDate(SIM.expiry, false)} (${doc.dte} din baaki)`);
@@ -669,12 +717,19 @@ function renderSimChain(t) {
   const doc = t.doc, x = doc.x, ks = doc.k, s = doc.s[t.i], atm = atmOf(s), n = doc.s.length;
   // spot chart: current day for intraday timeframes, whole range for 1 day
   let d;
+  const startMs = simFirstEntryMs(), pnlOf = (r, i) => parseDate(r.d).getTime() + barMin(r, i) * 60000 < startMs ? null : simPosPnl(r, i);
+  let pnlSeries = [], pnlMarks = [];
+  if (SIM.pos.length) {
+    const pnlY = SIM.tf === 'D' ? SIM.days.map(r => pnlOf(r, r.s.length - 1)) : doc.s.map((_, j) => pnlOf(doc, j));
+    pnlSeries = [{ name: 'Position P&L', y: pnlY, color: '#a78bfa', axis: 'R', width: 1.8, fmt: v => fmtMoney(v, true) }];
+    pnlMarks = simPeakMarkers(pnlY);
+  }
   if (SIM.tf === 'D') {
-    d = { x: SIM.days.map(r => fmtShort(r.d)), xt: j => `${fmtDate(SIM.days[j].d)} · close ${INR2.format(SIM.days[j].s[SIM.days[j].s.length - 1])}`, series: [{ name: S.sym + ' close', y: SIM.days.map(r => r.s[r.s.length - 1]), color: '#60a5fa', fill: 'bottom', fmt: v => INR2.format(v) }], markers: [{ i: t.di, color: 'rgba(255,255,255,0.6)' }], onClick: j => { stopSim(); const k = SIM.ticks.findIndex(q => q.di === j); SIM.cur = k < 0 ? SIM.cur : k; renderSim(); } };
+    d = { x: SIM.days.map(r => fmtShort(r.d)), xt: j => `${fmtDate(SIM.days[j].d)} · close ${INR2.format(SIM.days[j].s[SIM.days[j].s.length - 1])}`, series: [{ name: S.sym + ' close', y: SIM.days.map(r => r.s[r.s.length - 1]), color: '#60a5fa', fill: 'bottom', fmt: v => INR2.format(v) }, ...pnlSeries], markers: [{ i: t.di, color: 'rgba(255,255,255,0.6)' }, ...pnlMarks], onClick: j => { stopSim(); const k = SIM.ticks.findIndex(q => q.di === j); SIM.cur = k < 0 ? SIM.cur : k; renderSim(); } };
   } else {
     const x = [], ticks = [];
     for (let j = 0; j < n; j++) { const lab = (barMin(doc, j) - (9 * 60 + 15)) % 30 === 0; x.push(lab ? clockShort(barMin(doc, j)) : ''); if (lab) ticks.push(j); }
-    d = { x, xTicks: ticks, xt: j => `${clock(barMin(doc, j))} · ${S.sym} ${INR2.format(doc.s[j])} · VIX ${doc.v[j].toFixed(2)}`, series: [{ name: S.sym, y: doc.s, color: '#60a5fa', fill: 'bottom', fmt: v => INR2.format(v) }], markers: [{ i: t.i, color: 'rgba(255,255,255,0.6)' }], onClick: j => { stopSim(); let k = -1, bd = Infinity; SIM.ticks.forEach((q, qi) => { if (q.di !== t.di) return; const dd = Math.abs(q.i - j); if (dd < bd) { bd = dd; k = qi; } }); SIM.cur = k < 0 ? SIM.cur : k; renderSim(); } };
+    d = { x, xTicks: ticks, xt: j => `${clock(barMin(doc, j))} · ${S.sym} ${INR2.format(doc.s[j])} · VIX ${doc.v[j].toFixed(2)}`, series: [{ name: S.sym, y: doc.s, color: '#60a5fa', fill: 'bottom', fmt: v => INR2.format(v) }, ...pnlSeries], markers: [{ i: t.i, color: 'rgba(255,255,255,0.6)' }, ...pnlMarks], onClick: j => { stopSim(); let k = -1, bd = Infinity; SIM.ticks.forEach((q, qi) => { if (q.di !== t.di) return; const dd = Math.abs(q.i - j); if (dd < bd) { bd = dd; k = qi; } }); SIM.cur = k < 0 ? SIM.cur : k; renderSim(); } };
   }
   $$('#tab-itchain [data-sim-chart-title]').forEach(el => el.textContent = SIM.tf === 'D' ? `${S.sym} close — ${fmtDate(SIM.days[0].d, false)} se ${fmtDate(SIM.days[SIM.days.length - 1].d, false)}` : `${S.sym} — ${fmtDate(doc.d)}`);
   simSpotChart.setData(d);
@@ -686,7 +741,7 @@ function renderSimChain(t) {
     if (pnl != null) total += pnl;
     rows += `<tr><td>${m + 1}</td><td class="l">${p.time}</td><td class="${p.s > 0 ? 'side-b' : 'side-s'}">${p.s > 0 ? 'Buy' : 'Sell'}</td><td>${p.t}</td><td>${INR.format(p.k)}</td><td>${p.q}</td><td>${fmtPx(p.px)}</td><td>${now == null ? '—' : fmtPx(now)}</td><td>${pnl == null ? '—' : span(pnl, v => fmtMoney(v, true))}</td><td><button class="rm" data-pos="${m}" title="Remove">×</button></td></tr>`;
   });
-  $('#simPositions').innerHTML = SIM.pos.length ? `<table><thead><tr><th>#</th><th class="l">Entry time</th><th>Side</th><th>Type</th><th>Strike</th><th>Lots</th><th>Entry ₹</th><th>Now ₹</th><th>P&amp;L</th><th></th></tr></thead><tbody>${rows}</tbody></table><div class="legs-summary"><span class="pill">Total P&amp;L: <b>${span(total, v => fmtMoney(v, true))}</b></span><span class="pill">Positions: <b>${SIM.pos.length}</b></span></div>` : '<div class="empty">Abhi koi position nahi. Option chain mein kisi strike ke bagal mein <b>B</b> (buy) ya <b>S</b> (sell) dabao — entry is waqt ke price par hoga.</div>';
+  $('#simPositions').innerHTML = SIM.pos.length ? `<table><thead><tr><th>#</th><th class="l">Entry time</th><th>Side</th><th>Type</th><th>Strike</th><th>Lots</th><th>Entry ₹</th><th>Now ₹</th><th>P&amp;L</th><th></th></tr></thead><tbody>${rows}</tbody></table><div class="legs-summary"><span class="pill">Total P&amp;L: <b>${span(total, v => fmtMoney(v, true))}</b></span><span class="pill">Positions: <b>${SIM.pos.length}</b></span>${simExtremePills()}</div>` : '<div class="empty">Abhi koi position nahi. Option chain mein kisi strike ke bagal mein <b>B</b> (buy) ya <b>S</b> (sell) dabao — entry is waqt ke price par hoga.</div>';
   // chain
   const all = SIM.range === 'all', lo = atm - SIM.range * S.step, hi = atm + SIM.range * S.step, real = t.i >= n - 1;
   let html = `<table class="chain"><thead><tr><th></th><th>Call OI</th><th>Call LTP</th><th>Call IV</th><th>Call Delta</th><th class="strike">Strike</th><th>Put Delta</th><th>Put IV</th><th>Put LTP</th><th>Put OI</th><th></th></tr></thead><tbody>`;
@@ -745,8 +800,8 @@ async function init() {
   const presets = $('#preset'); presets.innerHTML = Object.entries(PRESETS).map(([k, p]) => `<option value="${k}">${p.name}</option>`).join(''); presets.value = S.preset;
   $('#quickDates').innerHTML = [['1W', 5], ['2W', 10], ['1M', 22], ['3M', 66], ['6M', 132], ['1Y', 252]].map(([n, k]) => `<button data-k="${k}">${n} ago</button>`).join('');
   $('#simChainWrap').onclick = e => { const b = e.target.closest('[data-sim-buy]'); if (!b) return; const [side, typ, k] = b.dataset.simBuy.split(':'); const t = SIM.ticks[SIM.cur]; if (!t) return;
-    const ki = t.doc.k.indexOf(Number(k)); if (ki < 0) return; SIM.pos.push({ t: typ, k: Number(k), s: side === 'B' ? 1 : -1, q: SIM.lots, px: simPx(t.doc, ki, typ, t.i), lot: t.doc.lot, time: simLabel(t) }); renderSimChain(t); };
-  $('#simPositions').onclick = e => { const b = e.target.closest('[data-pos]'); if (!b) return; SIM.pos.splice(+b.dataset.pos, 1); renderSim(); };
+    const ki = t.doc.k.indexOf(Number(k)); if (ki < 0) return; SIM.pos.push({ id: ++SIM.seq, ms: t.ms, t: typ, k: Number(k), s: side === 'B' ? 1 : -1, q: SIM.lots, px: simPx(t.doc, ki, typ, t.i), lot: t.doc.lot, time: simLabel(t) }); renderSimChain(t); };
+  $('#simPositions').onclick = e => { const g = e.target.closest('[data-goto]'); if (g) { e.preventDefault(); stopSim(); SIM.cur = +g.dataset.goto; renderSim(); return; } const b = e.target.closest('[data-pos]'); if (!b) return; SIM.pos.splice(+b.dataset.pos, 1); renderSim(); };
   $('#simClear').onclick = () => { SIM.pos = []; renderSim(); };
   inp.onchange = () => { if (!inp.value) return; S.entry = inp.value; S.expiryLocked = false; loadEntryDay(); };
   $('#quickDates').onclick = e => { const b = e.target.closest('button'); if (!b) return; S.entry = IDX.days[Math.max(0, IDX.days.length - 1 - +b.dataset.k)][0]; inp.value = S.entry; S.expiryLocked = false; loadEntryDay(); };

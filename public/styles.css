@@ -224,3 +224,8 @@ footer { color: var(--muted); font-size: 11.5px; padding: 14px 22px 30px; border
 .live-status.busy .dot { background: var(--accent); animation: pulse 1s ease-in-out infinite; }
 .live-status.warn .dot { background: var(--orange); }
 @keyframes pulse { 50% { opacity: .35; } }
+
+.sim-row input.sim-num { width: 92px; min-height: 30px; padding: 4px 8px; }
+.sim-note { color: var(--orange); font-size: 13px; font-weight: 600; }
+.goto { color: var(--accent-2); font-weight: 600; text-decoration: none; }
+.goto:hover { text-decoration: underline; }
