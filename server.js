@@ -206,8 +206,11 @@ function apiBacktest(c, q) {
   }
   const net = legs.reduce((a, l) => a - l.s * l.q * l.entry, 0) * lot;
   const last = rows[rows.length - 1];
+  const dte0 = dayDiff(entry, expiry);
+  const cap = estCapital(legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry })), day0.s,
+    l => impliedVol(l.entry, day0.s, l.k, Math.max(dte0, 1) / 365, l.t) || l.iv || day0.vix / 100, dte0);
   return {
-    sym: c.sym, entry, expiry, lot,
+    sym: c.sym, entry, expiry, lot, capital: cap.capital, capitalMode: cap.mode, capitalNote: capNote(cap),
     legs: legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, entry: l.entry, model: l.model })),
     rows,
     exitDate: last.d, expired: dayDiff(last.d, expiry) >= 0,
@@ -215,6 +218,44 @@ function apiBacktest(c, q) {
     days: rows.length - 1,
   };
 }
+
+// Estimated capital for a position. Exchange SPAN files are not public, so this is an approximation
+// calibrated to typical index-option margins: uncovered short legs are charged their worst loss in a
+// spot / volatility shock (with a notional floor that fades away from the money), several uncovered
+// shorts get a spread benefit, hedged positions are charged their maximum loss at expiry, and a 2 %
+// exposure margin applies to the net short notional. Buying only needs the premium.
+function estCapital(legs, spot, ivOf, dte) {
+  const T = Math.max(dte, 1) / 365, R = 0.065;
+  const m = legs.map(l => Object.assign({}, l, { m: l.s * l.q * l.lot, iv: ivOf(l) }));
+  const v0 = m.reduce((a, l) => a + l.m * l.px, 0);            // + = premium paid, − = premium received
+  const shorts = m.filter(l => l.s < 0), longs = m.filter(l => l.s > 0);
+  const shortN = shorts.reduce((a, l) => a + Math.abs(l.m) * spot, 0), longN = longs.reduce((a, l) => a + Math.abs(l.m) * spot, 0);
+  if (!shorts.length) return { capital: Math.max(0, v0), mode: 'premium', risk: 0, exposure: 0 };   // buying only: the premium is the capital
+  const val = (l, S, dv, atExpiry) => atExpiry ? Math.max(l.t === 'CE' ? S - l.k : l.k - S, 0) : bsPrice(S, l.k, T, R, Math.max(0.03, l.iv + dv), l.t);
+  const shocks = [[-0.06, 0.08], [-0.03, 0.04], [0.03, 0.04], [0.06, 0.08]];   // [spot move, volatility points added]
+  // (a) whole position: worst loss in one shock
+  let worst = 0;
+  for (const [mv, dv] of shocks) worst = Math.max(worst, v0 - m.reduce((a, l) => a + l.m * val(l, spot * (1 + mv), dv), 0));
+  // any long leg of the same type flattens the payoff beyond its strike, so the short leg's loss is capped
+  const open = shorts.filter(l => !longs.some(g => g.t === l.t));
+  let spanSum = 0;
+  for (const l of open) {
+    let legWorst = 0;
+    for (const [mv, dv] of shocks) legWorst = Math.max(legWorst, l.m * (l.px - val(l, spot * (1 + mv), dv)));
+    const z = Math.abs(l.k - spot) / Math.max(1, spot * l.iv * Math.sqrt(T));
+    spanSum += Math.max(legWorst, 0.035 * Math.abs(l.m) * spot * Math.exp(-0.5 * z * z));
+  }
+  const combo = spanSum * (open.length > 1 ? 0.75 : 1);          // two or more uncovered shorts get a spread benefit
+  // (c) maximum loss at expiry, only when the payoff is bounded on both sides
+  const pay = f => v0 - m.reduce((a, l) => a + l.m * val(l, spot * f, 0, true), 0);
+  let expLoss = 0;
+  if (Math.abs(pay(0.5) - pay(0.6)) < 1 && Math.abs(pay(1.4) - pay(1.5)) < 1) for (let f = 0.5; f <= 1.5; f += 0.005) expLoss = Math.max(expLoss, pay(f));
+  const exposure = 0.02 * Math.max(0, shortN - longN);
+  const risk = Math.max(worst, combo, expLoss, v0);
+  return { capital: Math.round(risk + exposure), mode: 'margin', risk: Math.round(risk), exposure: Math.round(exposure) };
+}
+const capNote = c => c.mode === 'premium' ? 'Sirf buy kiya hai — capital = premium' : `Risk (shock / max loss) ₹${INRfmt(c.risk)} + exposure margin ₹${INRfmt(c.exposure)} — broker ke SPAN se thoda alag ho sakta hai`;
+const INRfmt = v => Math.round(v).toLocaleString('en-IN');
 
 // Repeat one strategy on every historical date: strikes are taken as offsets from that
 // day's ATM strike and the expiry closest in DTE to the current one is used.
@@ -243,7 +284,9 @@ function apiRepeat(c, q) {
       pnl = L.reduce((a, l, k) => { const m = legPrice(day, best.k, l, day.s, day.vix, dte); return a + l.s * l.q * (m.px - l.entry); }, 0) * lot;
     }
     const net = L.reduce((a, l) => a - l.s * l.q * l.entry, 0) * lot;
-    trades.push({ d: day0.d, e: best.e, pnl: round(pnl), net: round(net), ret: net ? Math.round(pnl / Math.abs(net) * 1000) / 10 : 0 });
+    const cap = estCapital(L.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry })), day0.s,
+      l => impliedVol(l.entry, day0.s, l.k, Math.max(dayDiff(day0.d, best.e), 1) / 365, l.t) || l.iv || day0.vix / 100, dayDiff(day0.d, best.e));
+    trades.push({ d: day0.d, e: best.e, pnl: round(pnl), net: round(net), cap: cap.capital, ret: net ? Math.round(pnl / Math.abs(net) * 1000) / 10 : 0 });
   }
   if (!trades.length) return { error: 'Koi trade possible nahi tha — strikes ya DTE badal kar dekho' };
   const wins = trades.filter(t => t.pnl > 0), losses = trades.filter(t => t.pnl <= 0);
@@ -255,6 +298,8 @@ function apiRepeat(c, q) {
       n: trades.length, wins: wins.length, winRate: Math.round(wins.length / trades.length * 1000) / 10,
       total: round(sum(trades)), avg: round(sum(trades) / trades.length), avgRet: Math.round(trades.reduce((a, t) => a + t.ret, 0) / trades.length * 10) / 10,
       avgWin: wins.length ? round(gw / wins.length) : 0, avgLoss: losses.length ? round(gl / losses.length) : 0,
+      avgCap: round(trades.reduce((a, t) => a + (t.cap || 0), 0) / trades.length),
+      avgRetCap: Math.round(trades.reduce((a, t) => a + (t.cap ? t.pnl / t.cap * 100 : 0), 0) / trades.length * 10) / 10,
       best: Math.max(...trades.map(t => t.pnl)), worst: Math.min(...trades.map(t => t.pnl)),
       profitFactor: gl ? Math.round(gw / Math.abs(gl) * 100) / 100 : null,
     },
