@@ -1,0 +1,13 @@
+{
+  "name": "nifty-option-backtester",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NIFTY, SENSEX and CRUDEOIL option strategy builder, backtester and simulator on real closing data",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --max-old-space-size=320 server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

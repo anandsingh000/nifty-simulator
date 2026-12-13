@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NIFTY / SENSEX Option Strategy Builder, Backtester &amp; Simulator — real closing data</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M6 22l6-8 5 5 9-12' stroke='%233b82f6' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">◆</span> Option Strategy <em>Backtester</em></div>
+  <div class="seg sym" id="symSwitch"><button data-sym="NIFTY" class="active">NIFTY</button><button data-sym="SENSEX">SENSEX</button><button data-sym="CRUDEOIL">CRUDEOIL</button></div>
+  <div class="sub">NIFTY, SENSEX aur CRUDEOIL — real closing data par apni strategy test karo — market close ke baad price kya tha, aur strategy lagate toh kitna profit / loss hota.</div>
+  <div class="data-badge" id="dataBadge">Loading dataset…</div>
+  <div class="live-status" id="liveStatus" title=""><span class="dot"></span>Auto-update status load ho raha hai…</div>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="strategy">Strategy &amp; Backtest</button>
+  <button class="tab" data-tab="eod">Market Close Data</button>
+  <button class="tab" data-tab="chain">Historical Option Chain</button>
+  <button class="tab" data-tab="itchain">Option Chain Simulator</button>
+  <button class="tab" data-tab="itoi">Open Interest Simulator</button>
+</nav>
+
+<main>
+  <!-- ================= STRATEGY & BACKTEST ================= -->
+  <section id="tab-strategy" class="tabpane active">
+    <div class="controls panel">
+      <label>Entry date <input type="date" id="entryDate"></label>
+      <div class="quick" id="quickDates"></div>
+      <label>Expiry <select id="expiry"></select></label>
+      <label title="Koi bhi beetchuki expiry chuno — entry date zaroorat par khud peechhe ho jayega">Expiry date <input type="date" id="expiryDate"></label>
+      <label>Ready-made strategy <select id="preset"></select></label>
+      <label>Strike width <select id="width">
+        <option value="100">100 pts</option>
+        <option value="200">200 pts</option>
+        <option value="300" selected>300 pts</option>
+        <option value="500">500 pts</option>
+      </select></label>
+      <label>Exit <select id="exitMode">
+        <option value="expiry">Hold till expiry</option>
+        <option value="custom">Custom date</option>
+      </select></label>
+      <label id="exitDateWrap" class="hidden">Exit date <input type="date" id="exitDate"></label>
+    </div>
+
+    <div class="workspace">
+      <aside class="panel chain-panel">
+        <div class="panel-head">
+          <h3>Option chain</h3>
+          <span class="muted" id="chainMeta"></span>
+        </div>
+        <div class="chain-tools">
+          <label>Strikes around ATM
+            <select id="chainRange">
+              <option value="all" selected>All strikes</option>
+              <option value="6">±6</option>
+              <option value="8">±8</option>
+              <option value="12">±12</option>
+              <option value="20">±20</option>
+            </select>
+          </label>
+        </div>
+        <div class="chain-wrap" id="chainWrap"></div>
+        <div class="legend"><b>B</b> = Buy &nbsp;·&nbsp; <b>S</b> = Sell &nbsp;·&nbsp; premium = closing price (₹) &nbsp;·&nbsp; OI ke liye Open Interest tabs dekho</div>
+      </aside>
+
+      <section class="panel legs-panel">
+        <div class="panel-head">
+          <h3>Your strategy</h3>
+          <button id="clearLegs" class="ghost">Clear</button>
+        </div>
+        <div id="legsWrap"></div>
+        <div class="legs-summary" id="legsSummary"></div>
+        <div class="panel-head sub"><h4>Payoff at expiry</h4><span class="muted" id="payoffMeta"></span></div>
+        <canvas id="payoffChart" class="chart"></canvas>
+        <div class="payoff-stats" id="payoffStats"></div>
+      </section>
+
+      <section class="panel result-panel">
+        <div class="panel-head">
+          <h3>Backtest — day by day</h3>
+          <span class="muted" id="btMeta"></span>
+        </div>
+        <div id="btCards" class="cards"></div>
+        <div class="panel-head sub"><h4>Cumulative P&amp;L vs NIFTY</h4></div>
+        <canvas id="equityChart" class="chart"></canvas>
+        <div class="panel-head sub"><h4>Agar ye strategy har date par lagate toh?</h4><span class="muted" id="repeatMeta"></span></div>
+        <div id="repeatCards" class="cards"></div>
+        <canvas id="repeatChart" class="chart"></canvas>
+        <div class="table-wrap" id="btTableWrap"></div>
+      </section>
+    </div>
+  </section>
+
+  <!-- ================= MARKET CLOSE DATA ================= -->
+  <section id="tab-eod" class="tabpane">
+    <div class="panel">
+      <div class="panel-head">
+        <h3 id="eodTitle">Market close ke baad price kya tha?</h3>
+        <div class="seg" id="eodRange">
+          <button data-r="3M">3M</button><button data-r="6M">6M</button><button data-r="1Y">1Y</button><button data-r="ALL" class="active">All</button>
+        </div>
+      </div>
+      <canvas id="eodChart" class="chart tall"></canvas>
+      <div class="eod-summary" id="eodSummary"></div>
+      <div class="eod-tools">
+        <label>Month <select id="eodMonth"></select></label>
+        <span class="muted" id="eodCount"></span>
+      </div>
+      <div class="table-wrap tall" id="eodTableWrap"></div>
+    </div>
+  </section>
+
+  <!-- ================= HISTORICAL OPTION CHAIN ================= -->
+  <section id="tab-chain" class="tabpane">
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Option chain — kisi bhi date ke closing prices</h3>
+        <label>Date <input type="date" id="histDate"></label>
+        <label>Expiry <select id="histExpiry"></select></label>
+      </div>
+      <div class="chain-kpis" id="histKpis"></div>
+      <div class="panel-head sub"><h4>Open Interest by strike</h4></div>
+      <canvas id="oiChart" class="chart"></canvas>
+      <div class="table-wrap tall" id="histChainWrap"></div>
+    </div>
+  </section>
+
+  <!-- ================= OPTION CHAIN SIMULATOR ================= -->
+  <section id="tab-itchain" class="tabpane">
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Option Chain Simulator — back date, back expiry, market open (9:15) se close (3:30)</h3>
+        <div class="it-controls" data-sim-controls></div>
+      </div>
+      <div class="sim-transport" data-sim-transport></div>
+      <div class="sim-now"><span class="sim-datetime" data-sim-datetime></span><div class="sim-chips" data-sim-chips></div></div>
+      <div class="sim-grid">
+        <div class="sim-left">
+          <div class="panel-head sub"><h4 data-sim-chart-title>NIFTY</h4></div>
+          <canvas id="simSpotChart" class="chart"></canvas>
+          <div class="panel-head sub"><h4>Positions — chain mein B / S dabao, P&amp;L time ke saath badalta hai</h4><button class="ghost" id="simClear">Clear positions</button></div>
+          <div id="simPositions"></div>
+        </div>
+        <div class="sim-right">
+          <div class="panel-head sub"><h4>Option chain — <span class="muted" data-sim-expiry-label></span></h4></div>
+          <div class="table-wrap tall" id="simChainWrap"></div>
+        </div>
+      </div>
+      <p class="note">Har din ka closing premium, IV aur OI (aaj aur pichhla din) <b>real</b> hai (NSE / BSE bhavcopy). Index aur India VIX ka intraday path bhi real hai (Yahoo Finance). 9:15–3:29 ke option premiums us din ke real closing IV se ginte hain; day ke aakhri tick par value asli closing premium hai. Timeframe availability Yahoo ki seema par depend karti hai: 1-min sirf pichhle 30 din, 5/15/30-min pichhle 60 din, 1-hour pichhle 2 saal; usse purane dates par sirf <b>1 day</b>.</p>
+    </div>
+  </section>
+
+  <!-- ================= OPEN INTEREST SIMULATOR ================= -->
+  <section id="tab-itoi" class="tabpane">
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Open Interest Simulator — market open (9:15) se close (3:30)</h3>
+        <div class="it-controls" data-sim-controls></div>
+      </div>
+      <div class="sim-transport" data-sim-transport></div>
+      <div class="sim-now"><span class="sim-datetime" data-sim-datetime></span><div class="sim-chips" data-sim-chips></div></div>
+      <div class="it-kpis" id="oiKpis"></div>
+      <div class="panel-head sub"><h4>OI by strike — <span id="oiTimeLabel"></span></h4></div>
+      <canvas id="itOiBar" class="chart"></canvas>
+      <div class="panel-head sub"><h4>Total CE OI, PE OI aur Put/Call ratio — chart par click karke time badlo</h4></div>
+      <canvas id="itOiLine" class="chart"></canvas>
+      <p class="note">Open interest pichhle din ke close (real) se aaj ke close (real) ke beech interpolate hota hai — din ke beech ka exact OI exchange sirf end-of-day mein deta hai. <b>1 day</b> timeframe par har din ka OI real closing OI hai.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <b>Data:</b> NSE aur BSE ke F&amp;O bhavcopy (UDiFF) se NIFTY aur SENSEX index options ki real closing premium; NIFTY 50, SENSEX aur India VIX daily data via Yahoo Finance (SENSEX ke liye India VIX proxy hai).
+  Backtest entry aur exit closing premium par maana gaya hai; 1 lot = us expiry ka lot size. Brokerage, taxes, slippage aur margin shamil nahi hain.
+  Sirf educational purpose ke liye — ye investment advice nahi hai.
+</footer>
+
+<div id="loading" class="loading hidden"><span class="spinner"></span><span id="loadingText">Load ho raha hai…</span></div>
+<div id="tooltip" class="tooltip hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>

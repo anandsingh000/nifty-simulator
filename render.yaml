@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: option-strategy-backtester
+    runtime: node
+    plan: free
+    branch: main
+    buildCommand: npm install --omit=dev
+    startCommand: node --max-old-space-size=320 server.js
+    healthCheckPath: /api/index
