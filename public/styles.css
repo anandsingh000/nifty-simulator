@@ -229,3 +229,11 @@ footer { color: var(--muted); font-size: 11.5px; padding: 14px 22px 30px; border
 .sim-note { color: var(--orange); font-size: 13px; font-weight: 600; }
 .goto { color: var(--accent-2); font-weight: 600; text-decoration: none; }
 .goto:hover { text-decoration: underline; }
+
+/* ---------- capital detail ---------- */
+.cap-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; }
+.cap-box { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.cap-box .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .3px; }
+.cap-box .v { font-size: 15px; font-weight: 700; margin-top: 2px; }
+.cap-box.strong { border-color: #2a3a5c; background: linear-gradient(135deg, #13203a, #0f1729); }
+.cap-box.strong .v { font-size: 17px; color: #fff; }

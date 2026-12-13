@@ -287,7 +287,7 @@ function renderLegs() {
   });
   $('#legsWrap').innerHTML = html + '</tbody></table>';
   const net = bt && bt.legs.length === S.legs.length ? bt.net : null;
-  $('#legsSummary').innerHTML = `<span class="pill">Net premium: <b>${net == null ? '—' : fmtMoney(Math.abs(net))}</b> <span class="${net > 0 ? 'pos' : 'neg'}">${net > 0 ? 'Credit' : 'Debit'}</span></span><span class="pill">Lot size: <b>${bt ? bt.lot : '—'}</b></span>${bt && bt.capital ? `<span class="pill" title="${esc(bt.capitalNote)}">Capital (est.): <b>${fmtMoney(bt.capital)}</b></span>` : ''}<span class="pill">Expiry: <b>${fmtDate(S.expiry, false)}</b></span>${bt && bt.legs.some(l => l.model) ? '<span class="pill muted">* model price (contract ne us din trade nahi kiya)</span>' : ''}`;
+  $('#legsSummary').innerHTML = `<span class="pill">Net premium: <b>${net == null ? '—' : fmtMoney(Math.abs(net))}</b> <span class="${net > 0 ? 'pos' : 'neg'}">${net > 0 ? 'Credit' : 'Debit'}</span></span><span class="pill">Lot size: <b>${bt ? bt.lot : '—'}</b></span>${bt && bt.capital ? `<span class="pill" title="${esc(bt.capitalNote)}">Capital (est.): <b>${fmtMoney(bt.capital)}</b></span>` : ''}${bt && bt.capitalHedgePremium > 0 ? `<span class="pill" title="Buy legs ka premium jo short legs ko hedge karta hai">Hedge ka premium: <b>${fmtMoney(bt.capitalHedgePremium)}</b></span>` : ''}${bt && bt.capitalUnhedged ? `<span class="pill" title="Agar short leg ke saath buy wali leg na hoti">Bina hedge ke short: <b>${fmtMoney(bt.capitalUnhedged)}</b></span>` : ''}<span class="pill">Expiry: <b>${fmtDate(S.expiry, false)}</b></span>${bt && bt.legs.some(l => l.model) ? '<span class="pill muted">* model price (contract ne us din trade nahi kiya)</span>' : ''}`;
 }
 let btSeq = 0;
 function runBacktest() {
@@ -315,7 +315,7 @@ function renderBacktest() {
   const pct = v => cap ? (v / cap) * 100 : 0;
   $('#btCards').innerHTML = `
     <div class="card final"><div class="k">Final P&amp;L ${bt.expired ? '(expiry)' : '(MTM)'}</div><div class="v ${cls(last.pnl)}">${fmtMoney(last.pnl, true)}</div><div class="s">${bt.capital ? span(last.pnl / bt.capital * 100, fmtPct) + ' on capital' : ''}</div></div>
-    <div class="card" title="${esc(bt.capitalNote || '')}"><div class="k">Capital required (est.)</div><div class="v">${fmtMoney(bt.capital)}</div><div class="s">${bt.capitalMode === 'premium' ? 'premium paid — sirf buy' : 'margin — short legs hain'} · 1 lot</div></div>
+    <div class="card" title="${esc(bt.capitalNote || '')}"><div class="k">Capital required (est.)</div><div class="v">${fmtMoney(bt.capital)}</div><div class="s">${bt.capitalMode === 'premium' ? 'premium paid — sirf buy' : bt.capitalHedged ? 'max loss — short leg buy se hedged hai' : 'margin — bina hedge ke short'} · 1 lot</div></div>
     <div class="card"><div class="k">Max profit (hold mein)</div><div class="v pos">${fmtMoney(bt.maxProfit, true)}</div><div class="s">${bt.days} din hold</div></div>
     <div class="card"><div class="k">Max loss (hold mein)</div><div class="v neg">${fmtMoney(bt.maxLoss, true)}</div><div class="s">drawdown ke waqt</div></div>
     <div class="card"><div class="k">${S.sym} entry → exit</div><div class="v">${INR.format(bt.rows[0].s)} → ${INR.format(last.s)}</div><div class="s">${span(last.s - bt.rows[0].s, v => fmtPts(v) + ' pts')}</div></div>
@@ -695,7 +695,7 @@ function estCapital(legs, spot, ivOf, dte) {
   if (Math.abs(pay(0.5) - pay(0.6)) < 1 && Math.abs(pay(1.4) - pay(1.5)) < 1) for (let f = 0.5; f <= 1.5; f += 0.005) expLoss = Math.max(expLoss, pay(f));
   const exposure = 0.02 * Math.max(0, shortN - longN);
   const risk = Math.max(worst, combo, expLoss, v0);
-  return { capital: Math.round(risk + exposure), mode: 'margin', risk: Math.round(risk), exposure: Math.round(exposure) };
+  return { capital: Math.round(risk + exposure), mode: 'margin', risk: Math.round(risk), exposure: Math.round(exposure), hedged: open.length === 0 };
 }
 // total P&L of all positions if the market were at bar i of that day's document
 function simPosPnl(doc, i) {
@@ -708,6 +708,18 @@ function simPeakMarkers(vals) {
   let hi = -1, lo = -1;
   vals.forEach((v, i) => { if (v == null) return; if (hi < 0 || v > vals[hi]) hi = i; if (lo < 0 || v < vals[lo]) lo = i; });
   return hi >= 0 && hi !== lo ? [{ i: hi, color: '#22c55e', label: 'Max profit', row: 1 }, { i: lo, color: '#ef4444', label: 'Max loss', row: 0 }] : [];
+}
+// capital detail for the positions: total, the hedge's own cost, the short margin that remains after
+// the hedge, and what the same legs would need without any hedge benefit
+function simCapitalBreakdown(cur) {
+  const cd = cur.doc, spot = cd.s[cur.i];
+  const ivOf = p => { const ki = cd.k.indexOf(p.k); return ki >= 0 ? simIv(cd, ki, p.t, cur.i) : 0.15; };
+  const total = estCapital(SIM.pos, spot, ivOf, cd.dte).capital;
+  const hedge = SIM.pos.filter(p => p.s > 0).reduce((a, p) => a + p.q * p.lot * p.px, 0);
+  const hasShort = SIM.pos.some(p => p.s < 0);
+  const alone = SIM.pos.reduce((a, p) => a + estCapital([p], spot, ivOf, cd.dte).capital, 0);
+  const box = (k, v, strong) => `<div class="cap-box${strong ? ' strong' : ''}"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+  return `<div class="cap-grid">${box('Total capital (est.)', fmtMoney(total), true)}${box('Hedge ka premium (buy legs)', hedge ? fmtMoney(hedge) : '—')}${box('Short ka margin, hedge ke saath', hasShort ? fmtMoney(Math.max(0, total - hedge)) : '—')}${hasShort ? box('Sell se mila premium', fmtMoney(SIM.pos.filter(p => p.s < 0).reduce((a, p) => a + p.q * p.lot * p.px, 0))) : box('Buy ka premium', fmtMoney(total))}${box('Bina hedge ke (sab akele)', fmtMoney(alone))}</div>`;
 }
 // highest and lowest total P&L over the whole simulation (from the first entry onwards)
 function simExtremePills() {
@@ -774,7 +786,7 @@ function renderSimChain(t) {
     if (pnl != null) total += pnl;
     rows += `<tr><td>${m + 1}</td><td class="l">${p.time}</td><td class="${p.s > 0 ? 'side-b' : 'side-s'}">${p.s > 0 ? 'Buy' : 'Sell'}</td><td>${p.t}</td><td>${INR.format(p.k)}</td><td>${p.q}</td><td>${fmtPx(p.px)}</td><td>${now == null ? '—' : fmtPx(now)}</td><td>${pnl == null ? '—' : span(pnl, v => fmtMoney(v, true))}</td><td><button class="rm" data-pos="${m}" title="Remove">×</button></td></tr>`;
   });
-  $('#simPositions').innerHTML = SIM.pos.length ? `<table><thead><tr><th>#</th><th class="l">Entry time</th><th>Side</th><th>Type</th><th>Strike</th><th>Lots</th><th>Entry ₹</th><th>Now ₹</th><th>P&amp;L</th><th></th></tr></thead><tbody>${rows}</tbody></table><div class="legs-summary"><span class="pill">Total P&amp;L: <b>${span(total, v => fmtMoney(v, true))}</b></span><span class="pill">Positions: <b>${SIM.pos.length}</b></span>${(() => { const c = estCapital(SIM.pos, cd.s[cur.i], p => { const ki = cd.k.indexOf(p.k); return ki >= 0 ? simIv(cd, ki, p.t, cur.i) : 0.15; }, cd.dte); return c.capital > 0 ? `<span class="pill" title="${c.mode === 'premium' ? 'Sirf buy kiya hai — capital = premium' : 'Shock loss + 2% exposure margin ka andaza — broker ke SPAN se alag ho sakta hai'}">Capital (est.): <b>${fmtMoney(c.capital)}</b></span><span class="pill">P&amp;L on capital: <b>${span(total / c.capital * 100, fmtPct)}</b></span>` : ''; })()}${simExtremePills()}</div>` : '<div class="empty">Abhi koi position nahi. Option chain mein kisi strike ke bagal mein <b>B</b> (buy) ya <b>S</b> (sell) dabao — entry is waqt ke price par hoga.</div>';
+  $('#simPositions').innerHTML = SIM.pos.length ? `<table><thead><tr><th>#</th><th class="l">Entry time</th><th>Side</th><th>Type</th><th>Strike</th><th>Lots</th><th>Entry ₹</th><th>Now ₹</th><th>P&amp;L</th><th></th></tr></thead><tbody>${rows}</tbody></table><div class="legs-summary"><span class="pill">Total P&amp;L: <b>${span(total, v => fmtMoney(v, true))}</b></span><span class="pill">Positions: <b>${SIM.pos.length}</b></span>${(() => { const c = estCapital(SIM.pos, cd.s[cur.i], p => { const ki = cd.k.indexOf(p.k); return ki >= 0 ? simIv(cd, ki, p.t, cur.i) : 0.15; }, cd.dte); return c.capital > 0 ? `<span class="pill" title="${c.mode === 'premium' ? 'Sirf buy kiya hai — capital = premium' : 'Shock loss + 2% exposure margin ka andaza — broker ke SPAN se alag ho sakta hai'}">Capital (est.): <b>${fmtMoney(c.capital)}</b></span><span class="pill">P&amp;L on capital: <b>${span(total / c.capital * 100, fmtPct)}</b></span>` : ''; })()}${simExtremePills()}</div>${simCapitalBreakdown(cur)}` : '<div class="empty">Abhi koi position nahi. Option chain mein kisi strike ke bagal mein <b>B</b> (buy) ya <b>S</b> (sell) dabao — entry is waqt ke price par hoga.</div>';
   // chain
   const all = SIM.range === 'all', lo = atm - SIM.range * S.step, hi = atm + SIM.range * S.step, real = t.i >= n - 1;
   let html = `<table class="chain"><thead><tr><th></th><th>Call OI</th><th>Call LTP</th><th>Call IV</th><th>Call Delta</th><th class="strike">Strike</th><th>Put Delta</th><th>Put IV</th><th>Put LTP</th><th>Put OI</th><th></th></tr></thead><tbody>`;
