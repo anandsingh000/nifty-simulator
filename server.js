@@ -207,10 +207,12 @@ function apiBacktest(c, q) {
   const net = legs.reduce((a, l) => a - l.s * l.q * l.entry, 0) * lot;
   const last = rows[rows.length - 1];
   const dte0 = dayDiff(entry, expiry);
-  const cap = estCapital(legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry })), day0.s,
-    l => impliedVol(l.entry, day0.s, l.k, Math.max(dte0, 1) / 365, l.t) || l.iv || day0.vix / 100, dte0);
+  const ivAt = l => impliedVol(l.entry, day0.s, l.k, Math.max(dte0, 1) / 365, l.t) || l.iv || day0.vix / 100;
+  const withLot = l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry });
+  const cap = estCapital(legs.map(withLot), day0.s, ivAt, dte0);
+  const capU = cap.hedged ? estCapital(legs.filter(l => l.s < 0).map(withLot), day0.s, ivAt, dte0).capital : null;
   return {
-    sym: c.sym, entry, expiry, lot, capital: cap.capital, capitalMode: cap.mode, capitalNote: capNote(cap),
+    sym: c.sym, entry, expiry, lot, capital: cap.capital, capitalMode: cap.mode, capitalHedged: !!cap.hedged, capitalHedgePremium: legs.filter(l => l.s > 0).reduce((a, l) => a + l.q * lot * l.entry, 0), capitalUnhedged: cap.hedged ? estCapital(legs.filter(l => l.s < 0).map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry })), day0.s, l => impliedVol(l.entry, day0.s, l.k, Math.max(dte0, 1) / 365, l.t) || l.iv || day0.vix / 100, dte0).capital : null, capitalNote: capNote(cap, capU),
     legs: legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, entry: l.entry, model: l.model })),
     rows,
     exitDate: last.d, expired: dayDiff(last.d, expiry) >= 0,
@@ -252,9 +254,10 @@ function estCapital(legs, spot, ivOf, dte) {
   if (Math.abs(pay(0.5) - pay(0.6)) < 1 && Math.abs(pay(1.4) - pay(1.5)) < 1) for (let f = 0.5; f <= 1.5; f += 0.005) expLoss = Math.max(expLoss, pay(f));
   const exposure = 0.02 * Math.max(0, shortN - longN);
   const risk = Math.max(worst, combo, expLoss, v0);
-  return { capital: Math.round(risk + exposure), mode: 'margin', risk: Math.round(risk), exposure: Math.round(exposure) };
+  const hedged = open.length === 0;
+  return { capital: Math.round(risk + exposure), mode: 'margin', risk: Math.round(risk), exposure: Math.round(exposure), hedged };
 }
-const capNote = c => c.mode === 'premium' ? 'Sirf buy kiya hai — capital = premium' : `Risk (shock / max loss) ₹${INRfmt(c.risk)} + exposure margin ₹${INRfmt(c.exposure)} — broker ke SPAN se thoda alag ho sakta hai`;
+const capNote = (c, u) => c.mode === 'premium' ? 'Sirf buy kiya hai — capital = premium' : c.hedged ? `Short leg ki long leg se hedge hai, isliye capital = max loss ₹${INRfmt(c.risk)}. Bina hedge ke short ka margin andaza ₹${INRfmt(u)} hota.` : `Risk (shock / max loss) ₹${INRfmt(c.risk)} + exposure margin ₹${INRfmt(c.exposure)} — broker ke SPAN se thoda alag ho sakta hai`;
 const INRfmt = v => Math.round(v).toLocaleString('en-IN');
 
 // Repeat one strategy on every historical date: strikes are taken as offsets from that
