@@ -296,7 +296,7 @@ function runBacktest() {
   runBacktest.t = setTimeout(async () => {
     const seq = ++btSeq;
     if (!S.legs.length) { S.bt = null; renderBacktest(); renderPayoff(); renderLegs(); renderRepeat(null); return; }
-    const p = { entry: S.entry, expiry: S.expiry, legs: JSON.stringify(S.legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q }))) };
+    const p = { entry: S.entry, expiry: S.expiry, live: 1, legs: JSON.stringify(S.legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q }))) };   // live: follow an open position through today's session
     if (S.exitMode === 'custom' && S.exit) p.exit = S.exit;
     const r = await API.backtest(p);
     if (seq !== btSeq) return;
@@ -311,19 +311,19 @@ function renderBacktest() {
     $('#btMeta').textContent = ''; equityChart.setData({ x: [], series: [], empty: 'Strategy chuno' }); return;
   }
   const last = bt.rows[bt.rows.length - 1];
-  $('#btMeta').textContent = `${fmtDate(bt.entry)} → ${fmtDate(bt.exitDate)} · ${bt.expired ? 'expiry par settle' : 'open (mark-to-market)'} · 1 lot = ${bt.lot}`;
+  $('#btMeta').textContent = `${fmtDate(bt.entry)} → ${fmtDate(bt.exitDate)} · ${bt.expired ? 'expiry par settle' : bt.live ? `aaj ke live market ke saath (${clock(bt.live.asof)} IST tak)` : 'open (mark-to-market)'} · 1 lot = ${bt.lot}`;
   const cap = Math.abs(bt.net);
   const pct = v => cap ? (v / cap) * 100 : 0;
   $('#btCards').innerHTML = `
-    <div class="card final"><div class="k">Final P&amp;L ${bt.expired ? '(expiry)' : '(MTM)'}</div><div class="v ${cls(last.pnl)}">${fmtMoney(last.pnl, true)}</div><div class="s">${bt.capital ? span(last.pnl / bt.capital * 100, fmtPct) + ' on capital' : ''}</div></div>
+    <div class="card final"><div class="k">Final P&amp;L ${bt.expired ? '(expiry)' : bt.live ? '(abhi tak, live)' : '(MTM)'}</div><div class="v ${cls(last.pnl)}">${fmtMoney(last.pnl, true)}</div><div class="s">${bt.capital ? span(last.pnl / bt.capital * 100, fmtPct) + ' on capital' : ''}</div></div>
     <div class="card" title="${esc(bt.capitalNote || '')}"><div class="k">Capital required (est.)</div><div class="v">${fmtMoney(bt.capital)}</div><div class="s">${bt.capitalMode === 'premium' ? 'premium paid — sirf buy' : bt.capitalHedged ? 'max loss — short leg buy se hedged hai' : 'margin — bina hedge ke short'} · 1 lot</div></div>
-    <div class="card"><div class="k">Max profit (hold mein)</div><div class="v pos">${fmtMoney(bt.maxProfit, true)}</div><div class="s">${bt.days} din hold</div></div>
+    <div class="card"><div class="k">Max profit (hold mein)</div><div class="v pos">${fmtMoney(bt.maxProfit, true)}</div><div class="s">${bt.live ? 'aaj ke live session samet' : bt.days + ' din hold'}</div></div>
     <div class="card"><div class="k">Max loss (hold mein)</div><div class="v neg">${fmtMoney(bt.maxLoss, true)}</div><div class="s">drawdown ke waqt</div></div>
     <div class="card"><div class="k">${S.sym} entry → exit</div><div class="v">${INR.format(bt.rows[0].s)} → ${INR.format(last.s)}</div><div class="s">${span(last.s - bt.rows[0].s, v => fmtPts(v) + ' pts')}</div></div>
     <div class="card"><div class="k">Net premium</div><div class="v">${fmtMoney(Math.abs(bt.net))}</div><div class="s">${bt.net > 0 ? '<span class="pos">Credit (receive kiya)</span>' : '<span class="neg">Debit (pay kiya)</span>'} · ${bt.lot} per lot</div></div>`;
   equityChart.fmtL = v => fmtMoney(v);
   equityChart.setData({
-    x: bt.rows.map(r => fmtShort(r.d)), xt: i => `${fmtDate(bt.rows[i].d)}<br><span class="muted">${S.sym} ${INR2.format(bt.rows[i].s)} · VIX ${bt.rows[i].vix == null ? '—' : bt.rows[i].vix.toFixed(2)}</span>`,
+    x: bt.rows.map(r => r.live ? clockShort(r.min) : fmtShort(r.d)), xt: i => `${fmtDate(bt.rows[i].d)}${bt.rows[i].live ? ' ' + clock(bt.rows[i].min) : ''}<br><span class="muted">${S.sym} ${INR2.format(bt.rows[i].s)} · VIX ${bt.rows[i].vix == null ? '—' : bt.rows[i].vix.toFixed(2)}</span>`,
     series: [
       { name: 'Cumulative P&L', y: bt.rows.map(r => r.pnl), color: '#60a5fa', fill: 'zero', fmt: v => fmtMoney(v, true) },
       { name: S.sym, y: bt.rows.map(r => r.s), color: '#f59e0b', axis: 'R', dash: [5, 4], width: 1.5, fmt: v => INR2.format(v) },
@@ -332,9 +332,10 @@ function renderBacktest() {
   const legHead = bt.legs.map(l => `<th>${l.s > 0 ? 'B' : 'S'} ${l.t} ${l.k}</th>`).join('');
   let html = `<table class="bt"><thead><tr><th class="l">Date</th><th>${S.sym}</th><th>Day %</th>${legHead}<th>Day P&amp;L</th><th>Total P&amp;L</th></tr></thead><tbody>`;
   bt.rows.forEach((r, i) => {
+    if (r.thin) return;                                    // live minutes: every 15th row in the table, all of them in the chart
     const prev = i ? bt.rows[i - 1] : null;
     const dayPnl = i ? r.pnl - prev.pnl : 0;
-    html += `<tr><td class="l">${fmtDate(r.d)}${r.m ? '<span class="muted" title="Us din contract trade nahi hua — model price">*</span>' : ''}</td><td>${INR2.format(r.s)}</td><td>${prev ? span(r.s - prev.s, v => fmtPct(v / prev.s * 100)) : '—'}</td>${r.p.map(v => `<td>${fmtPx(v)}</td>`).join('')}<td>${i ? span(dayPnl, v => fmtMoney(v, true)) : '<span class="muted">entry</span>'}</td><td>${span(r.pnl, v => fmtMoney(v, true))}</td></tr>`;
+    html += `<tr><td class="l">${fmtDate(r.d)}${r.live ? ' ' + clock(r.min) + ' <span class="live-tag">live</span>' : ''}${r.m && !r.live ? '<span class="muted" title="Us din contract trade nahi hua — model price">*</span>' : ''}</td><td>${INR2.format(r.s)}</td><td>${prev ? span(r.s - prev.s, v => fmtPct(v / prev.s * 100)) : '—'}</td>${r.p.map(v => `<td>${fmtPx(v)}</td>`).join('')}<td>${i ? span(dayPnl, v => fmtMoney(v, true)) : '<span class="muted">entry</span>'}</td><td>${span(r.pnl, v => fmtMoney(v, true))}</td></tr>`;
   });
   $('#btTableWrap').innerHTML = html + '</tbody></table>';
   $('#btTableWrap').scrollTop = $('#btTableWrap').scrollHeight;
@@ -934,6 +935,7 @@ async function init() {
   const first = $('[data-sim-controls]'); if (first) first.dataset.pos = '1';
   loadLiveStatus();
   setInterval(() => { if (SIM.live && !SIM.timer && document.visibilityState !== 'hidden') simLoad(true); }, 60000);   // live view follows the market
+  setInterval(() => { if (S.bt && S.bt.live && !document.hidden && $('.tab.active').dataset.tab === 'strategy') runBacktest(); }, 60000);   // an open backtest follows today's market
   await activateSymbol('NIFTY');
 }
 // Load one instrument (NIFTY or SENSEX) and reset every tab to its defaults
