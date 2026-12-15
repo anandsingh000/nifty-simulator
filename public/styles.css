@@ -110,7 +110,7 @@ tbody tr:hover { background: #16223a; }
 #legsWrap { overflow-x: auto; }
 .legs-panel .empty { color: var(--muted); padding: 18px 8px; text-align: center; border: 1px dashed var(--line); border-radius: 8px; }
 .legs th, .legs td { padding: 4px 4px; }
-.legs td input { width: 58px; padding: 4px 4px; min-height: 28px; text-align: right; }
+.legs td input { width: 70px; padding: 4px 4px; min-height: 28px; text-align: right; }
 .legs td input[data-f="q"] { width: 44px; }
 .legs td select { padding: 4px 2px; min-height: 28px; }
 .legs .side-b { color: var(--green); font-weight: 700; }
@@ -243,3 +243,6 @@ footer { color: var(--muted); font-size: 11.5px; padding: 14px 22px 30px; border
 .chip.livechip { background: rgba(220,38,38,0.14); border-color: rgba(239,68,68,0.55); color: #fecaca; font-weight: 600; }
 
 .live-tag { color: #f87171; font-size: 10px; font-weight: 700; text-transform: uppercase; margin-left: 2px; }
+
+#todayBtn { border-color: #7f1d1d; color: #fca5a5; font-weight: 700; }
+#todayBtn.on { background: #dc2626; border-color: #dc2626; color: #fff; }

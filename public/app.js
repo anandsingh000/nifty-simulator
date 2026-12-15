@@ -181,7 +181,8 @@ equityChart.fmtR = v => INR.format(v); eodChart.fmtL = v => INR.format(v); payof
 // ---------- state / API ----------
 let IDX = null;
 const IDX_CACHE = {};
-const S = { sym: 'NIFTY', step: 50, entry: null, expiry: null, expiryLocked: false, exitMode: 'expiry', exit: '', legs: [], width: 300, preset: 'bull-call', fromPreset: true, chainSteps: 'all', day: null, bt: null, hist: null, eodRange: 'ALL', eodMonth: '', eodPage: 0 };
+let LV = null;                                             // live-session status: is the market open, which date is today
+const S = { sym: 'NIFTY', step: 50, entry: null, entryTime: 'open', expiry: null, expiryLocked: false, exitMode: 'expiry', exit: '', legs: [], width: 300, preset: 'bull-call', fromPreset: true, chainSteps: 'all', day: null, bt: null, hist: null, eodRange: 'ALL', eodMonth: '', eodPage: 0 };
 const API = {
   index: sym => fetch('/api/index?sym=' + sym).then(r => r.json()),
   day: (sym, d, expiry, meta) => { const p = new URLSearchParams({ sym, date: d }); if (expiry) p.set('expiry', expiry); if (meta) p.set('meta', '1'); return fetch('/api/day?' + p).then(r => r.json()); },
@@ -226,11 +227,12 @@ async function loadEntryDay(remapAtm) {
     if (d.error) { $('#chainMeta').textContent = d.error; return; }
     S.day = d;
     if (remapAtm != null) { const a = atmOf(d.s); S.legs = S.legs.map(l => Object.assign({}, l, { k: l.k - remapAtm + a })); }
-    $('#chainMeta').textContent = `${S.sym} ${INR2.format(d.s)} · ${fmtDate(d.d)}`;
-    const xi = $('#exitDate'); xi.min = d.d; xi.max = S.expiry <= IDX.last ? S.expiry : IDX.last;
-    const i0 = IDX.days.findIndex(r => r[0] === d.d), i1 = Math.max(i0, IDX.days.findIndex(r => r[0] === xi.max));
-    xi.value = IDX.days[Math.min(i1, i0 + Math.ceil((i1 - i0) / 2))][0]; S.exit = xi.value;
-    chainScrollToAtm = true;
+    $('#chainMeta').textContent = d.live ? `${S.sym} ${INR2.format(d.s)} · ${fmtDate(d.d)} · live (${clock(d.asof)} IST tak) · aaj ke modelled price` : `${S.sym} ${INR2.format(d.s)} · ${fmtDate(d.d)}`;
+    const xi = $('#exitDate'); xi.min = d.d; xi.max = d.live ? d.d : (S.expiry <= IDX.last ? S.expiry : IDX.last);
+    if (d.live) { xi.value = d.d; S.exit = d.d; }               // today: no calendar row yet, the exit is the live session itself
+    else { const i0 = IDX.days.findIndex(r => r[0] === d.d), i1 = Math.max(i0, IDX.days.findIndex(r => r[0] === xi.max));
+      xi.value = IDX.days[Math.min(i1, i0 + Math.ceil((i1 - i0) / 2))][0]; S.exit = xi.value; }
+    chainScrollToAtm = true; syncLiveEntry();
     if (S.fromPreset) applyPreset(); else { renderChain(); renderLegs(); runBacktest(); }
   } finally { idle(); }
 }
@@ -296,7 +298,8 @@ function runBacktest() {
   runBacktest.t = setTimeout(async () => {
     const seq = ++btSeq;
     if (!S.legs.length) { S.bt = null; renderBacktest(); renderPayoff(); renderLegs(); renderRepeat(null); return; }
-    const p = { entry: S.entry, expiry: S.expiry, live: 1, legs: JSON.stringify(S.legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q }))) };   // live: follow an open position through today's session
+    const p = { entry: S.entry, expiry: S.expiry, live: 1, legs: JSON.stringify(S.legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q }))) };
+    if (S.day && S.day.live) p.etime = S.entryTime;   // live: follow an open position through today's session
     if (S.exitMode === 'custom' && S.exit) p.exit = S.exit;
     const r = await API.backtest(p);
     if (seq !== btSeq) return;
@@ -311,7 +314,9 @@ function renderBacktest() {
     $('#btMeta').textContent = ''; equityChart.setData({ x: [], series: [], empty: 'Strategy chuno' }); return;
   }
   const last = bt.rows[bt.rows.length - 1];
-  $('#btMeta').textContent = `${fmtDate(bt.entry)} → ${fmtDate(bt.exitDate)} · ${bt.expired ? 'expiry par settle' : bt.live ? `aaj ke live market ke saath (${clock(bt.live.asof)} IST tak)` : 'open (mark-to-market)'} · 1 lot = ${bt.lot}`;
+  $('#btMeta').textContent = bt.today
+    ? `${fmtDate(bt.entry)} · aaj ka live session (${clock(bt.live.asof)} IST tak) · entry ${bt.openedAt === 555 ? 'market open (9:15)' : clock(bt.openedAt)} par · 1 lot = ${bt.lot}`
+    : `${fmtDate(bt.entry)} → ${fmtDate(bt.exitDate)} · ${bt.expired ? 'expiry par settle' : bt.live ? `aaj ke live market ke saath (${clock(bt.live.asof)} IST tak)` : 'open (mark-to-market)'} · 1 lot = ${bt.lot}`;
   const cap = Math.abs(bt.net);
   const pct = v => cap ? (v / cap) * 100 : 0;
   $('#btCards').innerHTML = `
@@ -498,6 +503,7 @@ async function loadLiveStatus() {
   const el = $('#liveStatus'); if (!el) return;
   try {
     const st = await fetch('/api/update-status').then(r => r.json());
+    fetch('/api/sim/live?' + new URLSearchParams({ sym: S.sym })).then(r => r.json()).then(lv => { if (lv && !lv.error && (!LV || lv.open !== LV.open || lv.today !== LV.today)) { LV = lv; syncLiveEntry(); } }).catch(() => {});
     const ist = st.lastRun ? new Date(Date.parse(st.lastRun) + 5.5 * 3600000).toISOString().slice(11, 16) + ' IST' : '';
     const known = (st.errors || []).filter(e => !/^CRUDEOIL.*HTTP 403/.test(e));     // MCX refuses non-browser clients: known limitation
     let text, cls = 'ok';
@@ -547,6 +553,14 @@ const idxOfDate = d => IDX.days.findIndex(r => r[0] === d);
 const expLabel = (e, ref) => `${fmtDate(e, false)} · ${dayDiff(ref, e)} din${e < IDX.last ? ' · beet chuki' : ''}`;
 const daysOff = (a, b) => Math.round((parseDate(a) - parseDate(b)) / 86400000);
 const simMaxEnd = () => SIM.live ? SIM.start : (SIM.expiry && SIM.expiry <= IDX.last ? SIM.expiry : IDX.last);
+// today as an entry date is possible only while the live session is available
+function syncLiveEntry() {
+  const live = !!(LV && LV.open && LV.today);
+  const inp = $('#entryDate'); if (inp) inp.max = live ? LV.today : IDX.last;
+  const today = live && S.entry === LV.today;
+  $('#todayBtn').classList.toggle('hidden', !live); $('#todayBtn').classList.toggle('on', today);
+  $('#entryTimeWrap').classList.toggle('hidden', !today);
+}
 // switch the simulator to today's live session (index path from Yahoo, premiums at today's level)
 async function simGoLive() {
   busy('Aaj ka live data load ho raha hai…');
@@ -560,6 +574,7 @@ async function simGoLive() {
 async function simInit() {
   let lv = null;
   try { lv = await API.simLive({}); } catch (e) { /* offline: fall back to the back-dated view */ }
+  LV = lv && !lv.error ? lv : null; syncLiveEntry();
   if (lv && lv.open && lv.expiries && lv.expiries.length) {
     SIM.live = true; SIM.tfChosen = false; SIM.start = SIM.end = lv.today; SIM.expiries = lv.expiries; SIM.expiry = SIM.expiries[0];
     await simLoad();
@@ -896,13 +911,15 @@ async function init() {
   $$('.tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
   $('#symSwitch').onclick = e => { const b = e.target.closest('button[data-sym]'); if (!b || b.dataset.sym === S.sym) return; activateSymbol(b.dataset.sym); };
   const presets = $('#preset'); presets.innerHTML = Object.entries(PRESETS).map(([k, p]) => `<option value="${k}">${p.name}</option>`).join(''); presets.value = S.preset;
-  $('#quickDates').innerHTML = [['1W', 5], ['2W', 10], ['1M', 22], ['3M', 66], ['6M', 132], ['1Y', 252]].map(([n, k]) => `<button data-k="${k}">${n} ago</button>`).join('');
+  $('#quickDates').innerHTML = '<button id="todayBtn" class="hidden" title="Aaj ki entry — live market ke price par">● Aaj</button>' + [['1W', 5], ['2W', 10], ['1M', 22], ['3M', 66], ['6M', 132], ['1Y', 252]].map(([n, k]) => `<button data-k="${k}">${n} ago</button>`).join('');
   $('#simChainWrap').onclick = e => { const b = e.target.closest('[data-sim-buy]'); if (!b) return; const [side, typ, k] = b.dataset.simBuy.split(':'); const t = SIM.ticks[SIM.cur]; if (!t) return;
     const ki = t.doc.k.indexOf(Number(k)); if (ki < 0) return; SIM.pos.push({ id: ++SIM.seq, ms: t.ms, t: typ, k: Number(k), s: side === 'B' ? 1 : -1, q: SIM.lots, px: simPx(t.doc, ki, typ, t.i), lot: t.doc.lot, time: simLabel(t) }); renderSimChain(t); };
   $('#simPositions').onclick = e => { const g = e.target.closest('[data-goto]'); if (g) { e.preventDefault(); stopSim(); SIM.cur = +g.dataset.goto; renderSim(); return; } const b = e.target.closest('[data-pos]'); if (!b) return; SIM.pos.splice(+b.dataset.pos, 1); renderSim(); };
   $('#simClear').onclick = () => { SIM.pos = []; renderSim(); };
   inp.onchange = () => { if (!inp.value) return; S.entry = inp.value; S.expiryLocked = false; loadEntryDay(); };
-  $('#quickDates').onclick = e => { const b = e.target.closest('button'); if (!b) return; S.entry = IDX.days[Math.max(0, IDX.days.length - 1 - +b.dataset.k)][0]; inp.value = S.entry; S.expiryLocked = false; loadEntryDay(); };
+  $('#todayBtn').onclick = () => { if (!LV) return; S.entry = LV.today; inp.value = S.entry; S.expiryLocked = false; loadEntryDay(); };
+  $('#entryTime').onchange = e => { S.entryTime = e.target.value; runBacktest(); };
+  $('#quickDates').onclick = e => { const b = e.target.closest('button[data-k]'); if (!b) return; S.entry = IDX.days[Math.max(0, IDX.days.length - 1 - +b.dataset.k)][0]; inp.value = S.entry; S.expiryLocked = false; loadEntryDay(); };
   $('#expiry').onchange = e => { S.expiry = e.target.value; S.expiryLocked = true; loadEntryDay(); };
   // pick any past expiry directly: if it does not exist on the entry date (or lies before it), the entry moves ~30 days before that expiry
   $('#expiryDate').onchange = e => {
@@ -940,7 +957,7 @@ async function init() {
 }
 // Load one instrument (NIFTY or SENSEX) and reset every tab to its defaults
 async function activateSymbol(sym) {
-  S.sym = sym;
+  S.sym = sym; LV = null;
   $$('#symSwitch button').forEach(b => b.classList.toggle('active', b.dataset.sym === sym));
   busy(sym + ' ka data load ho raha hai…');
   IDX = IDX_CACHE[sym] || (IDX_CACHE[sym] = await API.index(sym));

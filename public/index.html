@@ -29,7 +29,8 @@
   <section id="tab-strategy" class="tabpane active">
     <div class="controls panel">
       <label>Entry date <input type="date" id="entryDate"></label>
-      <div class="quick" id="quickDates"></div>
+      <label id="entryTimeWrap" class="hidden" title="Aaj ki entry ka price kaise lein">Entry time <select id="entryTime"><option value="open">market open (9:15) par</option><option value="now">abhi ke price par</option></select></label>
+      <div class="quick" id="quickDates"><button id="todayBtn" class="hidden" title="Aaj ki entry — live market ke price par">● Aaj</button></div>
       <label>Expiry <select id="expiry"></select></label>
       <label title="Koi bhi beetchuki expiry chuno — entry date zaroorat par khud peechhe ho jayega">Expiry date <input type="date" id="expiryDate"></label>
       <label>Ready-made strategy <select id="preset"></select></label>
