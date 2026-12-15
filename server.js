@@ -168,7 +168,16 @@ function apiDay(c, q) {
   return Object.assign(head, { c: cRows, p: pRows, pc: prevClose(cRows, 'CE'), pp: prevClose(pRows, 'PE') });
 }
 
-function apiBacktest(c, q) {
+const pathCache = new Map();
+// today's index path so far, shared by the live view and open backtests (refreshed at most every 45 s)
+async function livePathCached(c, today) {
+  const key = c.sym + '|' + today + '|' + Math.floor(Date.now() / 45000);
+  if (pathCache.has(key)) return pathCache.get(key);
+  const p = await liveUpdate.livePath(c.sym === 'NIFTY' ? '%5ENSEI' : '%5EBSESN', today);
+  if (p) { pathCache.set(key, p); if (pathCache.size > 30) pathCache.delete(pathCache.keys().next().value); }
+  return p;
+}
+async function apiBacktest(c, q) {
   const days = c.days, dateIdx = c.dateIdx;
   const entry = q.get('entry');
   const ei = dateIdx.get(entry);
@@ -212,7 +221,7 @@ function apiBacktest(c, q) {
   const withLot = l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry });
   const cap = estCapital(legs.map(withLot), day0.s, ivAt, dte0);
   const capU = cap.hedged ? estCapital(legs.filter(l => l.s < 0).map(withLot), day0.s, ivAt, dte0).capital : null;
-  return {
+  const out = {
     sym: c.sym, entry, expiry, lot, capital: cap.capital, capitalMode: cap.mode, capitalHedged: !!cap.hedged, capitalHedgePremium: legs.filter(l => l.s > 0).reduce((a, l) => a + l.q * lot * l.entry, 0), capitalUnhedged: cap.hedged ? estCapital(legs.filter(l => l.s < 0).map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry })), day0.s, l => impliedVol(l.entry, day0.s, l.k, Math.max(dte0, 1) / 365, l.t) || l.iv || day0.vix / 100, dte0).capital : null, capitalNote: capNote(cap, capU),
     legs: legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, entry: l.entry, model: l.model })),
     rows,
@@ -220,6 +229,30 @@ function apiBacktest(c, q) {
     net: round(net), final: last.pnl, maxProfit: round(maxProfit), maxLoss: round(maxLoss),
     days: rows.length - 1,
   };
+  // A position that is still open on the newest data day is followed through today's live session,
+  // so an entry made yesterday shows how the strategy is doing right now.
+  if (q.get('live') && !out.expired && last.d === days[days.length - 1].d && c.root.hasVix !== false) {
+    const today = new Date(Date.now() + IST_MS).toISOString().slice(0, 10);
+    const path = today > last.d ? await livePathCached(c, today) : null;
+    if (path && path.s.length) {
+      const T0 = dayDiff(today, expiry), v0 = day0.vix || 15, n = path.s.length;
+      for (let i = 0; i < n; i++) {
+        const dte = T0 + (375 - i) / 1440;
+        const prices = legs.map(l => {
+          if (dte <= 0) return intrinsic(path.s[i], l.k, l.t);
+          const iv = Math.max(0.03, (l.iv || v0 / 100) * (path.v[i] / v0));
+          return bsPrice(path.s[i], l.k, dte / 365, 0.065, iv, l.t);
+        });
+        const pnl = legs.reduce((a, l, j) => a + l.s * l.q * (prices[j] - l.entry), 0) * lot;
+        const value = legs.reduce((a, l, j) => a + l.s * l.q * prices[j], 0) * lot;
+        maxProfit = Math.max(maxProfit, pnl); maxLoss = Math.min(maxLoss, pnl);
+        rows.push({ d: today, s: path.s[i], vix: path.v[i], p: prices.map(round), v: round(value), pnl: round(pnl), live: true, min: 555 + i, thin: i % 15 !== 0 && i !== n - 1 });
+      }
+      out.live = { d: today, asof: 555 + n - 1, bars: n };
+      out.final = rows[rows.length - 1].pnl; out.maxProfit = round(maxProfit); out.maxLoss = round(maxLoss);
+    }
+  }
+  return out;
 }
 
 // Estimated capital for a position. Exchange SPAN files are not public, so this is an approximation
@@ -394,7 +427,7 @@ async function apiSimLive(c, q) {
   if (liveCache.has(key)) return liveCache.get(key);
   const d0 = simDay(c, last, expiry);
   if (d0.error) return Object.assign(base, { error: d0.error });
-  const path = await liveUpdate.livePath(c.sym === 'NIFTY' ? '%5ENSEI' : '%5EBSESN', today);
+  const path = await livePathCached(c, today);
   if (!path || path.s.length < 5) return Object.assign(base, { error: 'Aaj ka live path abhi nahi mil raha — market band ho sakta hai ya thodi der baad try karo' });
   const doc = Object.assign({}, d0, { d: today, dte: dayDiff(today, expiry), pc: c.days[c.days.length - 1].c,          // previous official close
     s: path.s, v: path.v, so: 9 * 60 + 15, sc: 15 * 60 + 30, est: false, live: true, asof: path.lastMin, prevD: last });
@@ -460,7 +493,7 @@ function handle(req, res) {
     return send(200, JSON.stringify(apiIndex(c)));
   }
   if (u.pathname === '/api/day') return send(200, JSON.stringify(apiDay(c, u.searchParams)));
-  if (u.pathname === '/api/backtest') return send(200, JSON.stringify(apiBacktest(c, u.searchParams)));
+  if (u.pathname === '/api/backtest') { apiBacktest(c, u.searchParams).then(j => send(200, JSON.stringify(j)), e => send(200, JSON.stringify({ error: 'Backtest nahi chala: ' + (e && e.message) }))); return; }
   if (u.pathname === '/api/repeat') return send(200, JSON.stringify(apiRepeat(c, u.searchParams)));
   if (u.pathname === '/api/sim/range') return send(200, JSON.stringify(apiSimRange(c, u.searchParams)));
   if (u.pathname === '/api/update-status') {
