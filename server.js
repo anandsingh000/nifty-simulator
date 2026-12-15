@@ -151,8 +151,33 @@ function round(x) { return x == null ? null : Math.round(x * 100) / 100; }
 
 // ?expiry= returns only that expiry's contracts (the chain is shown one expiry at a time),
 // ?meta=1 returns the day header only — both keep payloads small on slow connections.
-function apiDay(c, q) {
+const istToday = () => new Date(Date.now() + IST_MS).toISOString().slice(0, 10);
+async function apiDay(c, q) {
   const d = q.get('date');
+  // today, while the exchange's end-of-day file does not exist yet: the latest closing chain re-priced at the
+  // current index / VIX level of the live session (so a strategy can be built on today's prices)
+  const lastD = c.days.length ? c.days[c.days.length - 1].d : null;
+  if (d === istToday() && lastD && d > lastD && c.root.hasVix !== false) {
+    const prev = loadDay(c, lastD);
+    if (!prev) return { error: 'Pichhle din ka data nahi mila' };
+    const path = await livePathCached(c, d);
+    if (!path || !path.s.length) return { error: 'Aaj ka live data abhi available nahi hai — market 9:15 AM ke baad khulta hai' };
+    const i = path.s.length - 1, spot = path.s[i], vix = path.v[i];
+    const head = { sym: c.sym, step: c.root.step, d, s: round(spot), vix: round(vix), lot: prev.lot, e: prev.e, ns: prev.e.map((e, k) => prev.c.reduce((a, r) => a + (r[0] === k ? 1 : 0), 0)), prevD: lastD, prevS: prev.s, live: true, asof: 555 + i };
+    if (q.get('meta')) return head;
+    const ei = prev.e.indexOf(q.get('expiry'));
+    if (ei < 0) return { error: 'Ye expiry aaj ke liye available nahi hai' };
+    const Tp = Math.max(dayDiff(lastD, q.get('expiry')), 0) / 365, Tn = Math.max(dayDiff(d, q.get('expiry')) + (375 - i) / 1440, 0) / 365, vRatio = vix / (prev.vix || vix);
+    const now = (r, t) => {
+      const close = r[5] > 0 ? r[5] : r[6];
+      const iv = close > 0.05 ? impliedVol(close, prev.s, r[1], Tp, t) : null;
+      const sig = Math.max(0.03, (iv || prev.vix / 100) * vRatio);
+      return round(Tn <= 0 ? intrinsic(spot, r[1], t) : bsPrice(spot, r[1], Tn, 0.065, sig, t));
+    };
+    const map = (rows, t) => rows.filter(r => r[0] === ei).map(r => { const px = now(r, t); return [[r[0], r[1], px, px, px, px, px, r[7], 0], r[5] > 0 ? r[5] : r[6]]; });
+    const cM = map(prev.c, 'CE'), pM = map(prev.p, 'PE');
+    return Object.assign(head, { c: cM.map(x => x[0]), p: pM.map(x => x[0]), pc: cM.map(x => round(x[1])), pp: pM.map(x => round(x[1])) });   // change = vs yesterday's close
+  }
   const i = c.dateIdx.get(d);
   if (i === undefined) return { error: 'Date not in dataset' };
   const day = loadDay(c, d);
@@ -177,9 +202,51 @@ async function livePathCached(c, today) {
   if (p) { pathCache.set(key, p); if (pathCache.size > 30) pathCache.delete(pathCache.keys().next().value); }
   return p;
 }
+// A strategy entered today: entry at today's open (or at the latest live minute), then followed through
+// the session so far. Premiums come from the latest closing IVs at today's index / VIX level.
+async function apiLiveBacktest(c, q, today) {
+  const lastD = c.days[c.days.length - 1].d, prev = loadDay(c, lastD);
+  const expiry = q.get('expiry'), ei = prev.e.indexOf(expiry);
+  if (ei < 0) return { error: 'Ye expiry aaj ke liye available nahi hai' };
+  let legs; try { legs = JSON.parse(q.get('legs')); } catch (e) { return { error: 'Legs parse nahi ho sake' }; }
+  if (!Array.isArray(legs) || !legs.length) return { error: 'Strategy mein koi leg nahi hai' };
+  legs = legs.map(l => ({ t: l.t === 'PE' ? 'PE' : 'CE', k: Number(l.k), s: Number(l.s) >= 0 ? 1 : -1, q: Math.max(1, Number(l.q) || 1) }));
+  const path = await livePathCached(c, today);
+  if (!path || path.s.length < 2) return { error: 'Aaj ka live data abhi available nahi hai — market 9:15 AM ke baad khulta hai' };
+  const n = path.s.length, lot = lotOf(prev, ei), openBar = q.get('etime') === 'now' ? n - 1 : 0;
+  const T = b => Math.max(dayDiff(today, expiry) + (375 - b) / 1440, 0) / 365;
+  const ivPrev = l => { const r = (l.t === 'CE' ? prev.c : prev.p).find(x => x[0] === ei && x[1] === l.k); return (r && r[5] > 0.05 && impliedVol(r[5], prev.s, l.k, Math.max(dayDiff(lastD, expiry), 0) / 365, l.t)) || prev.vix / 100; };
+  for (const l of legs) {
+    const sig = Math.max(0.03, ivPrev(l) * (path.v[openBar] / (prev.vix || path.v[openBar])));
+    l.entry = round(T(openBar) <= 0 ? intrinsic(path.s[openBar], l.k, l.t) : bsPrice(path.s[openBar], l.k, T(openBar), 0.065, sig, l.t));
+  }
+  const withLot = l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry });
+  const cap = estCapital(legs.map(withLot), path.s[openBar], l => ivPrev(l), dayDiff(today, expiry));
+  const capU = cap.hedged ? estCapital(legs.filter(l => l.s < 0).map(withLot), path.s[openBar], l => ivPrev(l), dayDiff(today, expiry)).capital : null;
+  const rows = []; let maxProfit = -Infinity, maxLoss = Infinity;
+  for (let i = openBar; i < n; i++) {
+    const prices = legs.map(l => {
+      if (T(i) <= 0) return intrinsic(path.s[i], l.k, l.t);
+      const sig = Math.max(0.03, ivPrev(l) * (path.v[i] / (prev.vix || path.v[i])));
+      return bsPrice(path.s[i], l.k, T(i), 0.065, sig, l.t);
+    });
+    const pnl = legs.reduce((a, l, j) => a + l.s * l.q * (prices[j] - l.entry), 0) * lot;
+    const value = legs.reduce((a, l, j) => a + l.s * l.q * prices[j], 0) * lot;
+    maxProfit = Math.max(maxProfit, pnl); maxLoss = Math.min(maxLoss, pnl);
+    rows.push({ d: today, s: path.s[i], vix: path.v[i], p: prices.map(round), v: round(value), pnl: round(pnl), live: true, min: 555 + i, thin: i % 15 !== 0 && i !== n - 1 && i !== openBar });
+  }
+  const last = rows[rows.length - 1], net = legs.reduce((a, l) => a - l.s * l.q * l.entry, 0) * lot;
+  return {
+    sym: c.sym, entry: today, expiry, lot, capital: cap.capital, capitalMode: cap.mode, capitalHedged: !!cap.hedged, capitalHedgePremium: legs.filter(l => l.s > 0).reduce((a, l) => a + l.q * lot * l.entry, 0), capitalUnhedged: capU, capitalNote: capNote(cap, capU),
+    legs: legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, entry: l.entry, model: false })),
+    rows, exitDate: today, expired: false, final: last.pnl, maxProfit: round(maxProfit), maxLoss: round(maxLoss), days: 0, net: round(net),
+    live: { d: today, asof: 555 + n - 1, bars: n }, openedAt: 555 + openBar, today: true,
+  };
+}
 async function apiBacktest(c, q) {
   const days = c.days, dateIdx = c.dateIdx;
   const entry = q.get('entry');
+  if (entry === istToday() && c.root.hasVix !== false && days.length && entry > days[days.length - 1].d) return apiLiveBacktest(c, q, entry);
   const ei = dateIdx.get(entry);
   if (ei === undefined) return { error: 'Entry date dataset mein nahi hai' };
   const day0 = loadDay(c, entry);
@@ -492,7 +559,7 @@ function handle(req, res) {
     if (liveUpdate.due()) liveUpdate.run();
     return send(200, JSON.stringify(apiIndex(c)));
   }
-  if (u.pathname === '/api/day') return send(200, JSON.stringify(apiDay(c, u.searchParams)));
+  if (u.pathname === '/api/day') { apiDay(c, u.searchParams).then(j => send(200, JSON.stringify(j)), e => send(200, JSON.stringify({ error: 'Day data nahi mila: ' + (e && e.message) }))); return; }
   if (u.pathname === '/api/backtest') { apiBacktest(c, u.searchParams).then(j => send(200, JSON.stringify(j)), e => send(200, JSON.stringify({ error: 'Backtest nahi chala: ' + (e && e.message) }))); return; }
   if (u.pathname === '/api/repeat') return send(200, JSON.stringify(apiRepeat(c, u.searchParams)));
   if (u.pathname === '/api/sim/range') return send(200, JSON.stringify(apiSimRange(c, u.searchParams)));
