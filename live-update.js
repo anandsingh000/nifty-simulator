@@ -11,8 +11,8 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const IST = 5.5 * 3600000;
 const KEEP_DAYS = 250;          // rolling window of the live store
 const FIRST_TRY_IST = 19 * 60 + 30;   // do not expect today's bhavcopy before 7:30 pm IST
-const MAX_BACK_DAYS = 60;       // after a long sleep, refetch at most the last 60 calendar days
-const state = { running: false, lastRun: null, added: [], errors: [], next: null };
+const MAX_BACK_DAYS = 120;      // after a long sleep, refetch at most the last 120 calendar days
+const state = { running: false, lastRun: null, added: [], addedAt: null, errors: [], tried: {} };
 let H = null;
 
 const istNow = () => new Date(Date.now() + IST);
@@ -26,7 +26,7 @@ async function get(url, asJson) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: asJson ? 'application/json' : '*/*', Referer: new URL(url).origin + '/' }, signal: AbortSignal.timeout(30000) });
-      if (r.status === 404) throw Object.assign(new Error('HTTP 404'), { noRetry: true });   // holiday / not published yet
+      if (r.status === 404 || r.status === 403) throw Object.assign(new Error('HTTP ' + r.status), { noRetry: true });   // holiday / not published yet / bot-filtered (MCX)
       if (!r.ok) throw new Error('HTTP ' + r.status + (r.status === 400 ? ' ' + (await r.text()).replace(/\s+/g, ' ').slice(0, 90) : ''));
       return asJson ? r.json() : Buffer.from(await r.arrayBuffer());
     } catch (e) {
@@ -154,7 +154,7 @@ async function yahooPath(symbol, date) {
     if (bv[base + m] != null) lv = bv[base + m];
     if (lv != null) v.push(Math.round(lv * 100) / 100);
   }
-  return s.length >= 300 && v.length >= 300 ? { d: date, step: 1, s, v } : null;
+  return s.length >= 300 && v.length >= 300 ? { d: date, step: 1, o: 9 * 60 + 15, x: 15 * 60 + 30, s, v } : null;
 }
 
 // ---------- live store (rolling window on disk) ----------
@@ -205,8 +205,9 @@ async function run() {
   if (state.running || !H) return;
   state.running = true;
   const now = istNow();
-  state.lastRun = now.toISOString();
+  state.lastRun = new Date().toISOString();
   const added = [], errors = [];
+  state.errors = [];
   try {
     for (const c of H.contexts()) {
       const last = c.days.length ? c.days[c.days.length - 1].d : null;
@@ -223,7 +224,8 @@ async function run() {
       const recent = candidates.slice(-Math.ceil(MAX_BACK_DAYS * 5 / 7));
       for (const date of recent) {
         const key = c.sym + date;
-        if ((state.tried[key] || 0) >= 4) continue;
+        const tr = state.tried[key];
+        if (tr && tr.n >= 4 && Date.now() - tr.at < 6 * 3600000) continue;
         try {
           if (!daily && c.sym !== 'CRUDEOIL') daily = await yahooDaily(c.sym === 'NIFTY' ? '%5ENSEI' : '%5EBSESN');
           const got = await fetchOne(c, date, daily);
@@ -234,24 +236,30 @@ async function run() {
           if (got.pathDoc) appendLive(`${c.sym}-paths.jsonl`, JSON.stringify(got.pathDoc));
           compactLive(c);
           added.push(c.sym + ' ' + date);
+          if (!state.added.includes(c.sym + ' ' + date)) state.added.push(c.sym + ' ' + date);
+          state.errors = [];
           delete state.tried[key];
         } catch (e) {
-          state.tried[key] = (state.tried[key] || 0) + 1;
-          errors.push(`${c.sym} ${date}: ${e.message}`);
-          if (date === today) break;      // today's file is usually just not published yet — retry later
+          errors.push(`${c.sym} ${date}: ${e.message}`); state.errors = errors.slice(-4);
+          // today's bhavcopy is usually just not published yet: do not count that as a failed attempt
+          if (date === today && /HTTP 404/.test(e.message)) break;
+          state.tried[key] = { n: ((tr && tr.n) || 0) + 1, at: Date.now() };
+          if (date === today) break;      // retry later
         }
         await wait(800);
       }
     }
   } catch (e) { errors.push(e.message); }
-  state.added = added; state.errors = errors.slice(-6); state.running = false;
+  state.running = false;
+  if (added.length) state.addedAt = new Date().toISOString();
   if (H.onDone) H.onDone(state);
 }
 
 module.exports = {
   init(hooks) { H = hooks; state.tried = {}; loadLive(); },
+  due() { const st = this.status(); return !!H && !st.running && (!st.lastRun || Date.now() - Date.parse(st.lastRun) > 30 * 60 * 1000); },
   run,                       // one pass (safe to call any time; skips while running)
-  status() { return { running: state.running, lastRun: state.lastRun, added: state.added, errors: state.errors, keepDays: KEEP_DAYS, firstTryIST: '19:30' }; },
+  status() { return { running: state.running, lastRun: state.lastRun, added: state.added, addedAt: state.addedAt, errors: state.errors, keepDays: KEEP_DAYS, firstTryIST: '19:30' }; },
   // exposed for tests: build one day without touching the dataset
   async fetchDay(sym, date) { const daily = (sym === 'CRUDEOIL') ? null : await yahooDaily(sym === 'NIFTY' ? '%5ENSEI' : '%5EBSESN'); return fetchOne({ sym }, date, daily); },
   _internals: { unzip, parseCsv, buildDay },

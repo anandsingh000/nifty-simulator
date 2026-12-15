@@ -11,10 +11,11 @@ const PUB = path.join(ROOT, 'public');
 const PORT = Number(process.env.PORT) || 3000;
 
 const SYMBOLS = {
-  NIFTY: { name: 'NIFTY 50', step: 50, index: 'nifty/index.json', days: 'nifty/days-*.jsonl.gz', paths: 'nifty/paths.jsonl.gz' },
-  SENSEX: { name: 'SENSEX', step: 100, index: 'sensex/index.json', days: 'sensex/days.jsonl.gz', paths: 'sensex/paths.jsonl.gz' },
-  // MCX crude oil options: end-of-day only (no intraday path, no volatility index)
-  CRUDEOIL: { name: 'CRUDEOIL (MCX)', step: 50, hasVix: false, index: 'crude/index.json', days: 'crude/days.jsonl.gz', paths: null },
+  NIFTY: { name: 'NIFTY 50', step: 50, openMin: 9 * 60 + 15, closeMin: 15 * 60 + 30, index: 'nifty/index.json', days: 'nifty/days-*.jsonl.gz', paths: 'nifty/paths.jsonl.gz' },
+  SENSEX: { name: 'SENSEX', step: 100, openMin: 9 * 60 + 15, closeMin: 15 * 60 + 30, index: 'sensex/index.json', days: 'sensex/days.jsonl.gz', paths: 'sensex/paths.jsonl.gz' },
+  // MCX crude oil options: 09:00 - 23:30 session, no volatility index; the intraday path is an estimate
+  // built from each day's real open / high / low / close (flagged `est`), because MCX publishes no history
+  CRUDEOIL: { name: 'CRUDEOIL (MCX)', step: 50, hasVix: false, openMin: 9 * 60, closeMin: 23 * 60 + 30, index: 'crude/index.json', days: 'crude/days.jsonl.gz', paths: 'crude/paths.jsonl.gz' },
 };
 // Data lives in gzipped JSON Lines bundles (one day per line, key "d" first on every line).
 // A bundle is gunzipped on first use and kept as a Buffer; each day is then a cheap slice + parse.
@@ -140,7 +141,7 @@ function apiIndex(c) {
   const last = days.length ? loadDay(c, days[days.length - 1].d) : null;
   if (!last) return { sym: c.sym, error: 'Is instrument ka data abhi available nahi hai', days: [] };
   return {
-    sym: c.sym, name: c.root.name, step: c.root.step, hasVix: c.root.hasVix !== false,
+    sym: c.sym, name: c.root.name, step: c.root.step, hasVix: c.root.hasVix !== false, session: [c.root.openMin, c.root.closeMin],
     first: days[0].d, last: days[days.length - 1].d, count: days.length,
     latest: { spot: last.s, lot: last.lot, expiries: last.e, vix: last.vix },
     days: days.map(r => [r.d, round(r.o), round(r.h), round(r.l), round(r.c), r.vix == null ? null : round(r.vix)]),
@@ -215,7 +216,7 @@ function apiBacktest(c, q) {
     sym: c.sym, entry, expiry, lot, capital: cap.capital, capitalMode: cap.mode, capitalHedged: !!cap.hedged, capitalHedgePremium: legs.filter(l => l.s > 0).reduce((a, l) => a + l.q * lot * l.entry, 0), capitalUnhedged: cap.hedged ? estCapital(legs.filter(l => l.s < 0).map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, lot, px: l.entry })), day0.s, l => impliedVol(l.entry, day0.s, l.k, Math.max(dte0, 1) / 365, l.t) || l.iv || day0.vix / 100, dte0).capital : null, capitalNote: capNote(cap, capU),
     legs: legs.map(l => ({ t: l.t, k: l.k, s: l.s, q: l.q, entry: l.entry, model: l.model })),
     rows,
-    exitDate: last.d, expired: dayDiff(last.d, expiry) >= 0,
+    exitDate: last.d, expired: dayDiff(expiry, last.d) >= 0,   // settled only when the data reaches the expiry day
     net: round(net), final: last.pnl, maxProfit: round(maxProfit), maxLoss: round(maxLoss),
     days: rows.length - 1,
   };
@@ -358,6 +359,7 @@ function simDay(c, date, expiry) {
   const path = loadPath(c, date);
   const out = {
     sym: c.sym, d: date, dte: dayDiff(date, expiry), lot: lotOf(day, ei), pc: i > 0 ? c.days[i - 1].c : day.s, f: round(fwd),
+    so: path ? path.o : c.root.openMin, sc: path ? path.x : c.root.closeMin, est: !!(path && path.est),   // session open / close in minutes of day
     step: path ? path.step : 0, s: path ? path.s : [day.s], v: path ? path.v : [day.vix || 15],
     k: strikes,
     x: {
@@ -424,15 +426,18 @@ function handle(req, res) {
   const c = ctx(u.searchParams.get('sym'));
   if (u.pathname === '/api/index') {
     // a sleeping free-tier instance wakes up on a request: use it to check for new days (at most every 30 min)
-    const st = liveUpdate.status();
-    if (!st.running && (!st.lastRun || Date.now() - Date.parse(st.lastRun) > 30 * 60 * 1000)) liveUpdate.run();
+    if (liveUpdate.due()) liveUpdate.run();
     return send(200, JSON.stringify(apiIndex(c)));
   }
   if (u.pathname === '/api/day') return send(200, JSON.stringify(apiDay(c, u.searchParams)));
   if (u.pathname === '/api/backtest') return send(200, JSON.stringify(apiBacktest(c, u.searchParams)));
   if (u.pathname === '/api/repeat') return send(200, JSON.stringify(apiRepeat(c, u.searchParams)));
   if (u.pathname === '/api/sim/range') return send(200, JSON.stringify(apiSimRange(c, u.searchParams)));
-  if (u.pathname === '/api/update-status') return send(200, JSON.stringify(liveUpdate.status()));
+  if (u.pathname === '/api/update-status') {
+    // the browser polls this every few minutes, so an open page also picks up a new trading day
+    if (liveUpdate.due()) liveUpdate.run();
+    return send(200, JSON.stringify(liveUpdate.status()));
+  }
   if (u.pathname === '/api/symbols') return send(200, JSON.stringify({ symbols: Object.keys(SYMBOLS).map(k => ({ sym: k, name: SYMBOLS[k].name, step: SYMBOLS[k].step, days: ctx(k).days.length })) }));
   if (u.pathname.startsWith('/api/')) return send(404, JSON.stringify({ error: 'Not found' }));
 
