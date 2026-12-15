@@ -134,9 +134,8 @@ async function yahooDaily(symbol) {
   }
   return map;
 }
-// Intraday path for one date from Yahoo 1-minute bars
-async function yahooPath(symbol, date) {
-  const p1 = Math.floor(Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10), 3, 30) / 1000), p2 = p1 + 7 * 3600;
+// minute bars (index + India VIX) of one date inside a unix-seconds window
+async function minuteBars(symbol, date, p1, p2) {
   const bs = {}, bv = {};
   const dayStart = Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10));
   for (const [sym, map] of [[symbol, bs], ['%5EINDIAVIX', bv]]) {
@@ -146,15 +145,39 @@ async function yahooPath(symbol, date) {
     const q = r.indicators.quote[0];
     r.timestamp.forEach((t, i) => { if (q.close[i] != null) map[Math.round((t * 1000 + IST - dayStart) / 60000)] = q.close[i]; });
   }
+  return { bs, bv };
+}
+// Intraday path for one date from Yahoo 1-minute bars (full session)
+async function yahooPath(symbol, date) {
+  const p1 = Math.floor(Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10), 3, 30) / 1000), p2 = p1 + 7 * 3600;
+  const bars = await minuteBars(symbol, date, p1, p2);
+  if (!bars) return null;
   const base = 9 * 60 + 15, s = [], v = [];
   let ls = null, lv = null;
   for (let m = 0; m < 375; m++) {
-    if (bs[base + m] != null) ls = bs[base + m];
+    if (bars.bs[base + m] != null) ls = bars.bs[base + m];
     if (ls != null) s.push(Math.round(ls * 100) / 100);
-    if (bv[base + m] != null) lv = bv[base + m];
+    if (bars.bv[base + m] != null) lv = bars.bv[base + m];
     if (lv != null) v.push(Math.round(lv * 100) / 100);
   }
   return s.length >= 300 && v.length >= 300 ? { d: date, step: 1, o: 9 * 60 + 15, x: 15 * 60 + 30, s, v } : null;
+}
+// The current session so far (used by the "today, live" simulator view): bars from the open to the latest one
+async function livePath(symbol, date) {
+  const p1 = Math.floor(Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10), 3, 40) / 1000), p2 = Math.floor(Date.now() / 1000) + 900;
+  const bars = await minuteBars(symbol, date, p1, p2);
+  if (!bars) return null;
+  const base = 9 * 60 + 15, s = [], v = [];
+  let ls = null, lv = null;
+  for (let m = 0; m < 375; m++) {
+    const here = bars.bs[base + m] != null;           // stop at the latest bar that Yahoo actually has
+    if (!here && !ls) continue;
+    if (!here) break;
+    ls = bars.bs[base + m];
+    if (bars.bv[base + m] != null) lv = bars.bv[base + m];
+    s.push(Math.round(ls * 100) / 100); v.push(Math.round((lv == null ? ls : lv) * 100) / 100);
+  }
+  return s.length ? { s, v, lastMin: base + s.length - 1 } : null;
 }
 
 // ---------- live store (rolling window on disk) ----------
@@ -262,5 +285,6 @@ module.exports = {
   status() { return { running: state.running, lastRun: state.lastRun, added: state.added, addedAt: state.addedAt, errors: state.errors, keepDays: KEEP_DAYS, firstTryIST: '19:30' }; },
   // exposed for tests: build one day without touching the dataset
   async fetchDay(sym, date) { const daily = (sym === 'CRUDEOIL') ? null : await yahooDaily(sym === 'NIFTY' ? '%5ENSEI' : '%5EBSESN'); return fetchOne({ sym }, date, daily); },
+  livePath,
   _internals: { unzip, parseCsv, buildDay },
 };

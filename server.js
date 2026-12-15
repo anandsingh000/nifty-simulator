@@ -374,6 +374,36 @@ function simDay(c, date, expiry) {
   if (c.simCache.size > 250) c.simCache.delete(c.simCache.keys().next().value);
   return out;
 }
+const IST_MS = 5.5 * 3600000;
+const liveCache = new Map();
+// "Today, live" view: the session's index path so far (Yahoo, about a minute delayed) combined with the
+// latest closing chain, so the simulator can run through the current day's ticks.
+async function apiSimLive(c, q) {
+  const today = new Date(Date.now() + IST_MS).toISOString().slice(0, 10);
+  const mins = Math.floor(((Date.now() + IST_MS) % 86400000) / 60000), dow = new Date(Date.now() + IST_MS).getUTCDay();
+  const last = c.days.length ? c.days[c.days.length - 1].d : null;
+  const prev = last && last < today ? loadDay(c, last) : null;
+  const expiries = prev ? prev.e.filter(e => e >= today) : [];
+  const base = { sym: c.sym, today, open: !!(prev && c.root.hasVix !== false && dow !== 0 && dow !== 6 && mins >= 9 * 60 + 20), expiries, prevD: prev ? prev.d : null };
+  const expiry = q.get('expiry');
+  if (!expiry) return base;                                       // status only: is the market open, which expiries exist
+  if (last === today) { const d = simDay(c, today, expiry); return d.error ? Object.assign(base, { error: d.error }) : Object.assign(base, { days: [d] }); }
+  if (c.root.hasVix === false) return Object.assign(base, { open: false, error: 'CRUDEOIL ka live data available nahi hai — MCX apna live data public nahi karta' });
+  if (!base.open) return Object.assign(base, { error: 'Market abhi khula nahi hai — live data 9:20 AM ke baad aata hai' });
+  const key = c.sym + '|' + expiry + '|' + Math.floor(Date.now() / 45000);      // refresh at most every 45 s
+  if (liveCache.has(key)) return liveCache.get(key);
+  const d0 = simDay(c, last, expiry);
+  if (d0.error) return Object.assign(base, { error: d0.error });
+  const path = await liveUpdate.livePath(c.sym === 'NIFTY' ? '%5ENSEI' : '%5EBSESN', today);
+  if (!path || path.s.length < 5) return Object.assign(base, { error: 'Aaj ka live path abhi nahi mil raha — market band ho sakta hai ya thodi der baad try karo' });
+  const doc = Object.assign({}, d0, { d: today, dte: dayDiff(today, expiry), pc: c.days[c.days.length - 1].c,          // previous official close
+    s: path.s, v: path.v, so: 9 * 60 + 15, sc: 15 * 60 + 30, est: false, live: true, asof: path.lastMin, prevD: last });
+  const out = Object.assign(base, { days: [doc] });
+  liveCache.set(key, out);
+  if (liveCache.size > 40) liveCache.delete(liveCache.keys().next().value);
+  return out;
+}
+
 function apiSimRange(c, q) {
   const start = q.get('start'), expiry = q.get('expiry');
   let i = c.dateIdx.get(start);
@@ -437,6 +467,10 @@ function handle(req, res) {
     // the browser polls this every few minutes, so an open page also picks up a new trading day
     if (liveUpdate.due()) liveUpdate.run();
     return send(200, JSON.stringify(liveUpdate.status()));
+  }
+  if (u.pathname === '/api/sim/live') {
+    apiSimLive(c, u.searchParams).then(j => send(200, JSON.stringify(j)), e => send(200, JSON.stringify({ error: 'Live data nahi mila: ' + (e && e.message) })));
+    return;
   }
   if (u.pathname === '/api/symbols') return send(200, JSON.stringify({ symbols: Object.keys(SYMBOLS).map(k => ({ sym: k, name: SYMBOLS[k].name, step: SYMBOLS[k].step, days: ctx(k).days.length })) }));
   if (u.pathname.startsWith('/api/')) return send(404, JSON.stringify({ error: 'Not found' }));
