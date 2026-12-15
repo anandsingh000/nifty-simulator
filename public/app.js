@@ -14,7 +14,7 @@ const fmtMoney = (v, sign = false) => (v < 0 ? '−' : sign && v > 0 ? '+' : '')
 const fmtPct = v => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(2) + '%';
 const fmtPx = v => v == null ? '—' : INR2.format(v);
 const fmtPts = v => (v > 0 ? '+' : v < 0 ? '−' : '') + INR.format(Math.abs(v));
-function fmtOI(v) { if (v == null) return '—'; if (v >= 1e7) return (v / 1e7).toFixed(2) + 'Cr'; if (v >= 1e5) return (v / 1e5).toFixed(2) + 'L'; if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K'; return String(v); }
+function fmtOI(v) { if (v == null) return '—'; if (v >= 1e7) return (v / 1e7).toFixed(2) + 'Cr'; if (v >= 1e5) return (v / 1e5).toFixed(2) + 'L'; if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K'; return String(Math.round(v)); }
 const cls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
 const span = (v, fmt, extra = '') => `<span class="${cls(v)} ${extra}">${fmt(v)}</span>`;
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -497,13 +497,31 @@ async function loadLiveStatus() {
   try {
     const st = await fetch('/api/update-status').then(r => r.json());
     const ist = st.lastRun ? new Date(Date.parse(st.lastRun) + 5.5 * 3600000).toISOString().slice(11, 16) + ' IST' : '';
+    const known = (st.errors || []).filter(e => !/^CRUDEOIL.*HTTP 403/.test(e));     // MCX refuses non-browser clients: known limitation
     let text, cls = 'ok';
     if (st.running) { text = 'Naya data download ho raha hai…'; cls = 'busy'; }
-    else if (st.added && st.added.length) text = `Auto-update ON · pichhla run ${ist} · naya data juda: ${st.added.join(', ')}`;
-    else if (st.errors && st.errors.length) { text = `Auto-update ON · naya data abhi available nahi (bhavcopy shaam 7:30 ke baad aata hai) · pichhla run ${ist}`; cls = 'warn'; }
-    else text = 'Auto-update ON · market close ke baad (shaam 7:30 IST) us din ka data khud download aur store hota hai';
+    else if (known.length) { text = `Auto-update ON · naya data abhi available nahi (bhavcopy shaam 7:30 ke baad aata hai) · pichhla run ${ist}`; cls = 'warn'; }
+    else if (st.added && st.added.length) text = `Auto-update ON · naya data juda: ${st.added.join(', ')} · pichhla run ${ist}`;
+    else text = `Auto-update ON · data latest hai · pichhla run ${ist}`;
     el.className = 'live-status ' + cls; el.title = (st.errors || []).join('\n'); el.innerHTML = `<span class="dot"></span>${esc(text)}`;
+    // a day that arrived after this page loaded: extend the calendar without disturbing the open tab
+    const fresh = IDX ? (st.added || []).filter(x => x.startsWith(S.sym + ' ')).map(x => x.slice(S.sym.length + 1)).filter(d => d > IDX.last) : [];
+    if (fresh.length) await refreshCalendar();
+    clearTimeout(loadLiveStatus.t);
+    loadLiveStatus.t = setTimeout(loadLiveStatus, st.running ? 10000 : 2 * 60 * 1000);   // poll quickly while a download is in progress
   } catch (e) { el.className = 'live-status warn'; el.innerHTML = '<span class="dot"></span>Auto-update status nahi mila'; }
+  clearTimeout(loadLiveStatus.t);
+  loadLiveStatus.t = setTimeout(loadLiveStatus, 60000);
+}
+// reload the trading calendar after the live updater added newer days
+async function refreshCalendar() {
+  const oldLast = IDX.last;
+  IDX = await API.index(S.sym); IDX_CACHE[S.sym] = IDX;
+  if (IDX.last <= oldLast) return;
+  $('#dataBadge').textContent = `Real ${S.sym === 'NIFTY' ? 'NSE' : S.sym === 'SENSEX' ? 'BSE' : 'MCX'} closing data · ${fmtDate(IDX.first, false)} → ${fmtDate(IDX.last, false)} · ${IDX.count} trading days`;
+  for (const id of ['#entryDate', '#histDate']) { const el = $(id); if (el) { el.max = IDX.last; } }
+  if (S.day && S.expiry <= IDX.last) $('#exitDate').max = S.expiry;
+  if (SIM.days.length && SIM.end === oldLast) { SIM.end = simMaxEnd(); simLoad(); }
 }
 
 // ---------- simulator: option chain + open interest for any back date / back-dated expiry ----------
@@ -512,8 +530,10 @@ const simSpotChart = new LineChart($('#simSpotChart')), itOiBar = new BarChart($
 simSpotChart.fmtL = v => INR2.format(v); simSpotChart.fmtR = v => fmtMoney(v); itOiLine.fmtL = v => fmtOI(v); itOiLine.fmtR = v => v.toFixed(2);
 const TFS = [[1, '1 min'], [5, '5 min'], [15, '15 min'], [30, '30 min'], [60, '1 hour'], ['D', '1 day']];
 const nearestIdx = (arr, v) => { let b = 0, bd = Infinity; arr.forEach((x, j) => { const d = Math.abs(x - v); if (d < bd) { bd = d; b = j; } }); return b; };
-const barMin = (doc, i) => doc.step === 0 || i >= doc.s.length - 1 ? 15 * 60 + 30 : 9 * 60 + 15 + i * doc.step;
+// minute of day of bar i: every session runs from doc.so (open) to doc.sc (close), e.g. 9:15-15:30 for indices, 9:00-23:30 for MCX
+const barMin = (doc, i) => doc.step === 0 || i >= doc.s.length - 1 ? (doc.sc || 15 * 60 + 30) : (doc.so || 9 * 60 + 15) + i * doc.step;
 const clock = m => { const h = Math.floor(m / 60), mm = m % 60; return `${h % 12 || 12}:${String(mm).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+const clockAmp = m => { const h = Math.floor(m / 60), mm = m % 60; return `${h % 12 || 12}:${String(mm).padStart(2, '0')}${h < 12 ? 'a' : 'p'}`; };
 const clockShort = m => { const h = Math.floor(m / 60), mm = m % 60; return `${h % 12 || 12}:${String(mm).padStart(2, '0')}`; };
 function simLabel(t) {
   const dt = parseDate(t.doc.d), m = barMin(t.doc, t.i);
@@ -558,7 +578,7 @@ function simBuildTicks() {
     const n = doc.s.length;
     if (SIM.tf === 'D') { ticks.push({ di, i: n - 1 }); return; }
     for (let i = 0; i < n; i++) {
-      if (doc.step === 0 || doc.step >= SIM.tf || (barMin(doc, i) - (9 * 60 + 15)) % SIM.tf === 0 || i === n - 1) ticks.push({ di, i });
+      if (doc.step === 0 || doc.step >= SIM.tf || (barMin(doc, i) - (doc.so || 9 * 60 + 15)) % SIM.tf === 0 || i === n - 1) ticks.push({ di, i });
     }
   });
   for (const t of ticks) { t.doc = SIM.days[t.di]; t.ms = parseDate(t.doc.d).getTime() + barMin(t.doc, t.i) * 60000; }
@@ -753,7 +773,7 @@ function renderSim() {
   const chg = s - doc.pc, ivA = (simIv(doc, a, 'CE', i) + simIv(doc, a, 'PE', i)) / 2, fut = simFwd(doc, i);
   $$('[data-sim-note]').forEach(el => el.textContent = SIM.note || '');
   $$('[data-sim-datetime]').forEach(el => el.textContent = simLabel(t) + (SIM.tf === 'D' && doc.step !== 0 ? '  ·  close' : ''));
-  $$('[data-sim-chips]').forEach(el => el.innerHTML = `<span class="chip green">Spot <b>${INR2.format(s)}</b></span><span class="chip ${chg >= 0 ? 'green' : 'amber'}">Change <b>${span(chg, v => fmtPts(v))} ${span(chg, v => fmtPct(v / doc.pc * 100))}</b></span><span class="chip amber" title="Asli ATM call–put premium se nikla forward">Futures (implied) <b>${INR.format(fut)}</b></span><span class="chip">Lot size <b>${doc.lot}</b></span><span class="chip blue">${S.sym} IV <b>${(ivA * 100).toFixed(2)}</b></span>${IDX.hasVix === false ? '' : '<span class="chip">India VIX <b>' + doc.v[i].toFixed(2) + '</b></span>'}`);
+  $$('[data-sim-chips]').forEach(el => el.innerHTML = `<span class="chip green">Spot <b>${INR2.format(s)}</b></span><span class="chip ${chg >= 0 ? 'green' : 'amber'}">Change <b>${span(chg, v => fmtPts(v))} ${span(chg, v => fmtPct(v / doc.pc * 100))}</b></span><span class="chip amber" title="Asli ATM call–put premium se nikla forward">Futures (implied) <b>${INR.format(fut)}</b></span><span class="chip">Lot size <b>${doc.lot}</b></span><span class="chip blue">${S.sym} IV <b>${(ivA * 100).toFixed(2)}</b></span>${IDX.hasVix === false ? '' : '<span class="chip">India VIX <b>' + doc.v[i].toFixed(2) + '</b></span>'}${doc.est ? '<span class="chip amber" title="MCX intraday history public nahi hai — path us din ke asli Open, High, Low, Close se banaya gaya andaza hai">Intraday path: andaza (OHLC se)</span>' : ''}`);
   $$('[data-sim-expiry-label]').forEach(el => el.textContent = `${fmtDate(doc.d, false)} · expiry ${fmtDate(SIM.expiry, false)} (${doc.dte} din baaki)`);
   const active = $('.tab.active').dataset.tab;
   if (active === 'itchain') renderSimChain(t); else if (active === 'itoi') renderSimOi(t);
@@ -772,8 +792,8 @@ function renderSimChain(t) {
   if (SIM.tf === 'D') {
     d = { x: SIM.days.map(r => fmtShort(r.d)), xt: j => `${fmtDate(SIM.days[j].d)} · close ${INR2.format(SIM.days[j].s[SIM.days[j].s.length - 1])}`, series: [{ name: S.sym + ' close', y: SIM.days.map(r => r.s[r.s.length - 1]), color: '#60a5fa', fill: 'bottom', fmt: v => INR2.format(v) }, ...pnlSeries], markers: [{ i: t.di, color: 'rgba(255,255,255,0.6)' }, ...pnlMarks], onClick: j => { stopSim(); const k = SIM.ticks.findIndex(q => q.di === j); SIM.cur = k < 0 ? SIM.cur : k; renderSim(); } };
   } else {
-    const x = [], ticks = [];
-    for (let j = 0; j < n; j++) { const lab = (barMin(doc, j) - (9 * 60 + 15)) % 30 === 0; x.push(lab ? clockShort(barMin(doc, j)) : ''); if (lab) ticks.push(j); }
+    const x = [], ticks = [], labStep = n > 500 ? 120 : 30;
+    for (let j = 0; j < n; j++) { const lab = (barMin(doc, j) - (doc.so || 9 * 60 + 15)) % labStep === 0; x.push(lab ? (n > 500 ? clockAmp(barMin(doc, j)) : clockShort(barMin(doc, j))) : ''); if (lab) ticks.push(j); }
     d = { x, xTicks: ticks, xt: j => `${clock(barMin(doc, j))} · ${S.sym} ${INR2.format(doc.s[j])} · VIX ${doc.v[j].toFixed(2)}`, series: [{ name: S.sym, y: doc.s, color: '#60a5fa', fill: 'bottom', fmt: v => INR2.format(v) }, ...pnlSeries], markers: [{ i: t.i, color: 'rgba(255,255,255,0.6)' }, ...pnlMarks], onClick: j => { stopSim(); let k = -1, bd = Infinity; SIM.ticks.forEach((q, qi) => { if (q.di !== t.di) return; const dd = Math.abs(q.i - j); if (dd < bd) { bd = dd; k = qi; } }); SIM.cur = k < 0 ? SIM.cur : k; renderSim(); } };
   }
   $$('#tab-itchain [data-sim-chart-title]').forEach(el => el.textContent = SIM.tf === 'D' ? `${S.sym} close — ${fmtDate(SIM.days[0].d, false)} se ${fmtDate(SIM.days[SIM.days.length - 1].d, false)}` : `${S.sym} — ${fmtDate(doc.d)}`);
@@ -822,7 +842,7 @@ function renderSimOi(t) {
   } else {
     const x = [], ticks = [], ceS = [], peS = [], pcrS = [];
     for (let j = 0; j < n; j++) {
-      const lab = (barMin(doc, j) - (9 * 60 + 15)) % 30 === 0; x.push(lab ? clockShort(barMin(doc, j)) : ''); if (lab) ticks.push(j);
+      const lab = (barMin(doc, j) - (doc.so || 9 * 60 + 15)) % (n > 500 ? 120 : 30) === 0; x.push(lab ? (n > 500 ? clockAmp(barMin(doc, j)) : clockShort(barMin(doc, j))) : ''); if (lab) ticks.push(j);
       let a = 0, b = 0; ks.forEach((_, m) => { a += simOi(doc, m, 'CE', j); b += simOi(doc, m, 'PE', j); }); ceS.push(a); peS.push(b); pcrS.push(a ? b / a : 0);
     }
     d = { x, xTicks: ticks, xt: j => `${clock(barMin(doc, j))} · ${S.sym} ${INR2.format(doc.s[j])}`, series: [{ name: 'Total CE OI', y: ceS, color: '#22c55e', fmt: fmtOI }, { name: 'Total PE OI', y: peS, color: '#ef4444', fmt: fmtOI }, { name: 'Put/Call OI', y: pcrS, color: '#f59e0b', axis: 'R', dash: [5, 4], width: 1.5, fmt: v => v.toFixed(2) }], markers: [{ i: t.i, color: 'rgba(255,255,255,0.6)' }], onClick: j => { stopSim(); let k = -1, bd = Infinity; SIM.ticks.forEach((q, qi) => { if (q.di !== t.di) return; const dd = Math.abs(q.i - j); if (dd < bd) { bd = dd; k = qi; } }); SIM.cur = k < 0 ? SIM.cur : k; renderSim(); } };
@@ -880,7 +900,7 @@ async function init() {
   hd.onchange = () => { if (hd.value) loadHistDay(hd.value); };
   $('#histExpiry').onchange = () => { if (S.hist && S.hist.d) loadHistDay(S.hist.d, true); };
   const first = $('[data-sim-controls]'); if (first) first.dataset.pos = '1';
-  loadLiveStatus(); setInterval(loadLiveStatus, 5 * 60 * 1000);
+  loadLiveStatus();
   await activateSymbol('NIFTY');
 }
 // Load one instrument (NIFTY or SENSEX) and reset every tab to its defaults
@@ -894,7 +914,7 @@ async function activateSymbol(sym) {
   stopSim();
   $('#dataBadge').textContent = `Real ${sym === 'NIFTY' ? 'NSE' : sym === 'SENSEX' ? 'BSE' : 'MCX'} closing data · ${fmtDate(IDX.first, false)} → ${fmtDate(IDX.last, false)} · ${IDX.count} trading days`;
   $('#eodTitle').textContent = `${IDX.name} — market close ke baad price kya tha?`;
-  const inp = $('#entryDate'); inp.min = IDX.first; inp.max = IDX.last;
+  const inp = $('#entryDate'), hd = $('#histDate'); inp.min = hd.min = IDX.first; inp.max = hd.max = IDX.last; hd.value = IDX.last;
   S.entry = IDX.days[Math.max(0, IDX.days.length - 36)][0]; inp.value = S.entry;
   S.expiry = null; S.expiryLocked = false; S.exitMode = 'expiry'; $('#exitMode').value = 'expiry'; $('#exitDateWrap').classList.add('hidden');
   S.bt = null; S.legs = []; S.fromPreset = true; S.preset = 'bull-call'; $('#preset').value = S.preset; S.day = null;
